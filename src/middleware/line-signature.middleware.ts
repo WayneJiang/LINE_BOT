@@ -8,6 +8,10 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { readMessagingSecret } from "../config/line-messaging.config";
 import { validateSignature } from "@line/bot-sdk";
+import {
+  LINE_WEBHOOK_VERIFIED,
+  LineWebhookRequest,
+} from "../auth/line-webhook-verified";
 import type { NextFunction, Request, Response } from "express";
 
 /**
@@ -68,6 +72,8 @@ export class LineSignatureMiddleware implements NestMiddleware {
       throw new UnauthorizedException();
     }
 
+    // 簽章驗證通過：留下旗標，UserSessionGuard 的 lineWebhook 分支會檢查
+    (req as LineWebhookRequest)[LINE_WEBHOOK_VERIFIED] = true;
     next();
   }
 }

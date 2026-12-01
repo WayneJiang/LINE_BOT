@@ -6,6 +6,7 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { validateSignature } from "@line/bot-sdk";
 import { createHmac } from "crypto";
+import { LINE_WEBHOOK_VERIFIED } from "../auth/line-webhook-verified";
 import { LineSignatureMiddleware } from "./line-signature.middleware";
 
 // 以真實實作包一層，才能斷言 validateSignature 是否真的被呼叫
@@ -102,6 +103,20 @@ describe("LineSignatureMiddleware", () => {
       SECRET,
       sign(body),
     );
+  });
+
+  it("驗證通過後在 req 上設定私有旗標；失敗時不設定", () => {
+    const ok = makeReq({ signature: sign(body), rawBody: body });
+    run(SECRET, ok).call();
+    expect(
+      (ok as unknown as Record<symbol, unknown>)[LINE_WEBHOOK_VERIFIED],
+    ).toBe(true);
+
+    const bad = makeReq({ signature: "bad", rawBody: body });
+    expect(() => run(SECRET, bad).call()).toThrow(UnauthorizedException);
+    expect(
+      (bad as unknown as Record<symbol, unknown>)[LINE_WEBHOOK_VERIFIED],
+    ).toBeUndefined();
   });
 
   it("缺少簽章 -> 401，不呼叫 validateSignature", () => {

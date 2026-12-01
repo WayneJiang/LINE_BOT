@@ -1,24 +1,78 @@
-import { Injectable } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { OpeningCourseDto } from "src/dto/opening-sourse.dto";
-import { TraineeDto } from "src/dto/trainee.dto";
+import { RegisterTraineeDto, UpdateTraineeDto } from "src/dto/trainee.dto";
 import { TrainingPlanDto } from "src/dto/training-plan.dto";
 import {
   CreateTrainingRecordDto,
   GetTrainingRecordDto,
   UpdateTrainingRecordDto,
 } from "src/dto/training-record.dto";
-import { PlanType } from "src/enums/enum-constant";
+import {
+  CoachType,
+  PlanType,
+  VenueRentalStatus,
+} from "src/enums/enum-constant";
 import { Coach } from "src/entities/coach.entity";
 import { OpeningCourse } from "src/entities/opening-course.entity";
 import { Trainee } from "src/entities/trainee.entity";
 import { TrainingPlan } from "src/entities/training-plan.entity";
 import { TrainingRecord } from "src/entities/training-record.entity";
 import { TrainingTimeSlot } from "src/entities/training-time-slot.entity";
-import { Repository } from "typeorm";
+import { FreelanceCoach } from "src/entities/freelance-coach.entity";
+import { VenueRental } from "src/entities/venue-rental.entity";
+import {
+  DataSource,
+  IsNull,
+  Not,
+  Repository,
+  SelectQueryBuilder,
+} from "typeorm";
 import { CoachDto } from "src/dto/coach.dto";
+import type { MeView, Principal } from "../auth/principal";
+import {
+  AccessPolicyService,
+  MSG_NO_ACCESS,
+  coachReadScopeSql,
+  recordBelongsToCoachSql,
+} from "./access-policy.service";
+import {
+  CoachListItemView,
+  CoachView,
+  OpeningCourseView,
+  RecordView,
+  TraineeView,
+  toCoachListItem,
+  toCoachView,
+  toOpeningCourseView,
+  toRecordView,
+  toTraineeView,
+} from "../utils/response-view";
+
 import { PdfService } from "src/services/pdf.service";
-import { put } from "@vercel/blob";
+import { del, list, put } from "@vercel/blob";
+import { BLOB_LIST_MAX_PAGES } from "../utils/blob-list";
+import { LINE_USER_ID_PATTERN } from "../utils/line-user-id";
+import { lockFounderChange, lockSocialId } from "../utils/bind-lock";
+import { dbErrorInfo, isLockTimeout } from "../utils/db-error";
+import { NO_SHOW_SQL } from "../utils/rental-status";
+import { BUSINESS_TZ, monthRange } from "../utils/rental-time";
+import { VenueRentalRow } from "../utils/venue-rental-summary";
+import dayjs from "dayjs";
+import utc from "dayjs/plugin/utc";
+import timezone from "dayjs/plugin/timezone";
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
 
 interface MonthlySummaryRaw {
   coachName: string;
@@ -57,6 +111,13 @@ interface GroupFitnessSummaryRaw {
   traineeName: string;
 }
 
+const MSG_RELATION_MISMATCH = "資料關聯不一致";
+const UQ_TRAINEE_SOCIAL_ID = "unique_trainee";
+const PG_UNIQUE_VIOLATION = "23505";
+const MSG_TRAINEE_IS_COACH = "此 LINE 帳號已是教練帳號，無法註冊為學員";
+const MSG_TRAINEE_IS_FREELANCE = "此 LINE 帳號已綁定為自由教練，無法註冊為學員";
+const MSG_TRAINEE_EXISTS = "此 LINE 帳號已註冊為學員";
+
 /**
  * 課表順序（週一～週日）。不直接 ORDER BY dayOfWeek：
  * 那是字串比較，會排成 Friday, Monday, Saturday…
@@ -79,6 +140,8 @@ interface GroupFitnessIdleCourseRaw {
 
 @Injectable()
 export class DataService {
+  private readonly logger = new Logger(DataService.name);
+
   constructor(
     @InjectRepository(Trainee)
     private traineeRepository: Repository<Trainee>,
@@ -93,35 +156,79 @@ export class DataService {
     @InjectRepository(OpeningCourse)
     private openingCourseRepository: Repository<OpeningCourse>,
     private pdfService: PdfService,
+    @InjectRepository(FreelanceCoach)
+    private freelanceCoachRepository: Repository<FreelanceCoach>,
+    @InjectRepository(VenueRental)
+    private venueRentalRepository: Repository<VenueRental>,
+    private dataSource: DataSource,
+    private access: AccessPolicyService,
   ) {}
 
-  async getBySocialId(
-    socialId: string,
-  ): Promise<{ id: number; coach: boolean; trainee: boolean }> {
-    const coach = await this.coachRepository.findOneBy({ socialId });
-    const trainee = await this.traineeRepository.findOneBy({ socialId });
-
-    if (!coach && !trainee) {
-      return {
-        id: 0,
-        coach: false,
-        trainee: false,
-      };
+  /**
+   * editor 一律取自 principal.coachId，不接受 body。
+   * 只有 founder 可以寫入計畫與紀錄（D12、D13、D15、D16）：沒有 principal 或不是 founder 一律 403。
+   * coachId 不是正整數一律 400，
+   * 不回 200 false，也不得以 undefined 查詢（TypeORM 會忽略條件而取到任意一筆）。
+   * 必須在 try 之外呼叫，否則 400 會被 catch 吞成 false。
+   */
+  private requireEditorId(principal: Principal): number {
+    if (
+      principal === undefined ||
+      principal === null ||
+      principal.role !== "founder"
+    ) {
+      throw new ForbiddenException(MSG_NO_ACCESS);
     }
-
-    return {
-      id: coach ? coach.id : trainee.id,
-      coach: coach != null,
-      trainee: trainee != null,
-    };
+    const editorId = principal.coachId;
+    if (!Number.isInteger(editorId) || editorId <= 0) {
+      throw new BadRequestException("缺少編輯者（editor）");
+    }
+    return editorId;
   }
 
-  async getByCoachId(id: number): Promise<Coach> {
-    return this.coachRepository.findOneBy({ id });
+  /** 一般教練的範圍條件需要數字的 coachId；不是數字就拒絕（不能讓 undefined 進入比對或 SQL 參數） */
+  private scopeCoachId(principal: Principal): number {
+    if (typeof principal.coachId !== "number") {
+      throw new ForbiddenException(MSG_NO_ACCESS);
+    }
+    return principal.coachId;
   }
 
-  async getByTraineeId(id: number): Promise<Trainee> {
-    return this.traineeRepository
+  /** 稽核 log：只記動作、操作者、資源 id；不含個資 */
+  private audit(
+    action: string,
+    principal: Principal,
+    resourceId: number,
+  ): void {
+    this.logger.log(
+      `audit ${JSON.stringify({
+        action,
+        coachId: principal?.coachId ?? null,
+        resourceId,
+      })}`,
+    );
+  }
+
+  /** D3：教練只能取自己；回應只含 { id, name, coachType } */
+  async getByCoachId(
+    id: number,
+    principal: Principal,
+  ): Promise<CoachView | null> {
+    this.access.assertCanAccessCoach(principal, id);
+    const coach = await this.coachRepository.findOneBy({ id });
+    return coach ? toCoachView(coach) : null;
+  }
+
+  /**
+   * D4：先檢查讀取權限再查詢。一般教練的計畫在映射層依 3.3.2 過濾，
+   * 所以只對教練多 join 紀錄的開課（判斷團課紀錄是否屬於本人）。
+   */
+  async getByTraineeId(
+    id: number,
+    principal: Principal,
+  ): Promise<TraineeView | null> {
+    await this.access.assertCanReadTrainee(principal, id);
+    const queryBuilder = this.traineeRepository
       .createQueryBuilder("trainee")
       .leftJoinAndSelect("trainee.trainingPlan", "trainingPlanList")
       .leftJoinAndSelect(
@@ -132,24 +239,68 @@ export class DataService {
       .leftJoinAndSelect("trainingPlanList.editor", "editor")
       .leftJoinAndSelect("trainingPlanList.trainingRecord", "trainingRecord")
       .andWhere("trainee.id = :id", { id: id })
-      .addOrderBy("trainingPlanList.id", "ASC")
-      .getOne();
+      .addOrderBy("trainingPlanList.id", "ASC");
+    if (principal && principal.role === "coach") {
+      this.joinRecordCourse(queryBuilder);
+    }
+    const trainee = await queryBuilder.getOne();
+    if (!trainee) return null;
+    // canEdit 只給 coach／founder（學員本人的回應不含）；與 D11 共用同一個判斷
+    const canEdit =
+      principal.role === "coach" || principal.role === "founder"
+        ? await this.access.canWriteTrainee(principal, id)
+        : undefined;
+    return toTraineeView(trainee, principal, { canEdit });
   }
 
-  async getTrainees(): Promise<Trainee[]> {
-    return this.traineeRepository
+  /** 一般教練判斷團課紀錄歸屬需要的 join（開課與開課教練；軟刪除的開課由 TypeORM 排除） */
+  private joinRecordCourse(queryBuilder: SelectQueryBuilder<Trainee>): void {
+    queryBuilder
+      .leftJoinAndSelect("trainingRecord.openingCourse", "recordCourse")
+      .leftJoinAndSelect("recordCourse.coach", "recordCourseCoach");
+  }
+
+  /**
+   * D8：一般教練只回 coachReadScope 內的學員（與 D14 的檢查使用同一個 SQL 片段，
+   * 否則一筆 403 會讓前端整批失敗）。
+   */
+  async getTrainees(principal: Principal): Promise<TraineeView[]> {
+    // 防禦縱深：只有 founder、coach 可以呼叫（授權矩陣 D8），不依賴 guard，也不查 DB
+    if (
+      principal === undefined ||
+      principal === null ||
+      (principal.role !== "founder" && principal.role !== "coach")
+    ) {
+      throw new ForbiddenException(MSG_NO_ACCESS);
+    }
+    const queryBuilder = this.traineeRepository
       .createQueryBuilder("trainee")
       .leftJoinAndSelect("trainee.trainingPlan", "trainingPlan")
       .leftJoinAndSelect("trainingPlan.trainingTimeSlot", "trainingTimeSlot")
       .leftJoinAndSelect("trainingPlan.coach", "coach")
+      .leftJoinAndSelect("trainingPlan.editor", "editor")
       .leftJoinAndSelect("trainingPlan.trainingRecord", "trainingRecord")
       .orderBy("trainee.id", "ASC")
       .addOrderBy("trainingPlan.id", "ASC")
-      .addOrderBy("trainingRecord.id", "DESC")
-      .getMany();
+      .addOrderBy("trainingRecord.id", "DESC");
+    if (principal && principal.role === "coach") {
+      this.joinRecordCourse(queryBuilder);
+      queryBuilder.andWhere(coachReadScopeSql("trainee", "scopeCoachId"), {
+        scopeCoachId: this.scopeCoachId(principal),
+      });
+    }
+    const trainees = await queryBuilder.getMany();
+    return trainees.map((trainee) => toTraineeView(trainee, principal));
   }
 
   async createCoach(body: CoachDto): Promise<boolean> {
+    // Founder 不可直接建立（沒有 socialId 之後也無法以邀請綁定）：
+    // 必須先以 Team 建立 → 本人以邀請綁定 → 再升級。在 try 之外拋出，否則 catch 會變成 false
+    if (body.coachType === CoachType.Founder) {
+      throw new BadRequestException(
+        "創辦人帳號不可直接建立，請先以旗下教練建立並綁定後再升級",
+      );
+    }
     try {
       // 檢查是否已存在相同名字的 Coach
       const existingCoach = await this.coachRepository.findOne({
@@ -160,7 +311,7 @@ export class DataService {
         return false;
       }
 
-      // 建立 Coach
+      // 建立 Coach（socialId 一律為未綁定，只能經由邀請流程綁定）
       const coach = this.coachRepository.create({
         socialId: "",
         name: body.name,
@@ -170,76 +321,244 @@ export class DataService {
       await this.coachRepository.save(coach);
       return true;
     } catch (error) {
-      console.error("建立 Coach 時發生錯誤:", error);
+      this.logDbError("建立 Coach 失敗", error);
       return false;
     }
   }
 
-  async updateCoach(id: number, body: CoachDto): Promise<boolean> {
+  /**
+   * 管理員編輯教練：只更新 name、coachType，不寫入 socialId（綁定只能經由邀請流程）。
+   * - 升級為 Founder 需已綁定，以單一條件式 UPDATE 檢查並寫入，同時清除邀請。
+   * - 所有更新都帶「讀取時的 coachType」作為條件；影響列數不是 1 一律不算成功。
+   * - 不可降級自己，也不可讓系統沒有任何有效 Founder。
+   * 409 一律在 try 之外拋出，否則 catch 會把它變成 false。
+   */
+  async updateCoach(
+    id: number,
+    body: CoachDto,
+    adminCoachId: number,
+  ): Promise<boolean> {
+    let existing: Coach | null;
     try {
-      // 檢查是否已存在相同名字的 Coach
-      const existingCoach = await this.coachRepository.findOne({
-        where: { id },
-      });
+      existing = await this.coachRepository.findOne({ where: { id } });
+    } catch (error) {
+      this.logDbError("更新 Coach 失敗（查詢）", error);
+      return false;
+    }
+    if (!existing) {
+      return false;
+    }
 
-      if (!existingCoach) {
+    const promoting =
+      body.coachType === CoachType.Founder &&
+      existing.coachType !== CoachType.Founder;
+    const demoting =
+      existing.coachType === CoachType.Founder &&
+      body.coachType !== CoachType.Founder;
+
+    if (demoting) {
+      if (id === adminCoachId) {
+        throw new ConflictException("不可降級自己的創辦人身分");
+      }
+    }
+
+    let affected: number | undefined;
+    try {
+      const where = {
+        id,
+        deletedDate: IsNull(),
+        coachType: existing.coachType,
+        ...(promoting ? { socialId: Not("") } : {}),
+      };
+      // 升級或已是 Founder 時一併清除邀請（保險；正常情況本來就是 NULL）
+      const values =
+        promoting || existing.coachType === CoachType.Founder
+          ? { name: body.name, coachType: body.coachType, inviteToken: null }
+          : { name: body.name, coachType: body.coachType };
+      if (demoting) {
+        // 降級 Founder：「計數其他有效 Founder → 條件式 UPDATE」在同一個交易內，
+        // 並以固定的 advisory lock 序列化，避免兩位 Founder 同時降級對方而剩 0 位
+        affected = await this.dataSource.transaction(async (manager) => {
+          await lockFounderChange(manager);
+          const repository = manager.getRepository(Coach);
+          const otherFounders = await repository.count({
+            where: {
+              coachType: CoachType.Founder,
+              socialId: Not(""),
+              deletedDate: IsNull(),
+              id: Not(id),
+            },
+          });
+          if (otherFounders < 1) {
+            throw new ConflictException("至少需要保留一位有效的創辦人");
+          }
+          const result = await repository.update(where, values);
+          return result?.affected;
+        });
+      } else {
+        const result = await this.coachRepository.update(where, values);
+        affected = result?.affected;
+      }
+    } catch (error) {
+      // 409 不可被吞成 false；拿不到鎖回 503
+      if (error instanceof HttpException) throw error;
+      if (isLockTimeout(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
+      this.logDbError("更新 Coach 失敗", error);
+      return false;
+    }
+
+    if (affected !== 1) {
+      let current: Coach | null;
+      try {
+        current = await this.coachRepository.findOne({ where: { id } });
+      } catch (error) {
+        this.logDbError("更新 Coach 失敗（重新讀取）", error);
         return false;
       }
-
-      // 更新 Coach 資料
-      await this.coachRepository.update(
-        { id },
-        {
-          name: body.name,
-          coachType: body.coachType,
-          socialId: body.socialId,
-        },
-      );
-
-      return true;
-    } catch (error) {
-      console.error("更新 Coach 時發生錯誤:", error);
-      return false;
+      // 目標已不存在：維持既有行為回 false
+      if (!current) return false;
+      if (promoting && current.socialId === "") {
+        throw new ConflictException("尚未綁定的教練不可升級為創辦人");
+      }
+      throw new ConflictException("教練資料已變更，請重新整理");
     }
+
+    if (existing.coachType !== body.coachType) {
+      this.logger.log(
+        `coach:update-type admin=${adminCoachId} target=${id} from=${existing.coachType} to=${body.coachType}`,
+      );
+    }
+    return true;
   }
 
-  async getCoaches(): Promise<Coach[]> {
-    return this.coachRepository.find({
-      order: { id: "ASC" },
+  /** 只記錄 DB 錯誤的 code / constraint，不輸出原始錯誤物件（可能含參數與 SQL） */
+  private logDbError(message: string, error: unknown): void {
+    this.logger.error(`${message} ${JSON.stringify(dbErrorInfo(error))}`);
+  }
+
+  /** 是否為有效（未軟刪除）的 Founder；socialId 格式不符一律視為否 */
+  async isActiveFounder(socialId: string): Promise<boolean> {
+    if (typeof socialId !== "string" || !LINE_USER_ID_PATTERN.test(socialId)) {
+      return false;
+    }
+    return this.coachRepository.exists({
+      where: { socialId, coachType: CoachType.Founder },
     });
   }
 
-  async createTrainee(socialId: string, body: TraineeDto): Promise<boolean> {
+  /** D9：只回 { id, name, coachType, bound }，不含 socialId */
+  async getCoaches(): Promise<CoachListItemView[]> {
+    const coaches = await this.coachRepository.find({
+      order: { id: "ASC" },
+    });
+    return coaches.map((coach) => toCoachListItem(coach));
+  }
+
+  /**
+   * POST /trainee/me（取代 D10）：socialId 只取自 token，不接受任何來自 body 或路徑的身分。
+   * - 只有 pending 可以註冊；其他角色回 409（沿用既有的互斥訊息）；
+   * - 在 socialId 鎖內重新檢查互斥：Coach 以 withDeleted 檢查（已停用的教練不能轉成學員，Q13），
+   *   FreelanceCoach 只檢查未刪除，既有 Trainee 也以 withDeleted 檢查（含軟刪除列）；
+   * - 不寫入 note 與 lineDisplayName（使用預設值；LINE 名稱由下次 AU1 登入寫入）；成功回傳 { me }。
+   */
+  async registerTrainee(
+    principal: Principal,
+    socialId: string,
+    body: RegisterTraineeDto,
+  ): Promise<{ me: MeView }> {
+    if (typeof socialId !== "string" || !LINE_USER_ID_PATTERN.test(socialId)) {
+      throw new BadRequestException("socialId 格式不正確");
+    }
+    // fail-closed：沒有 principal（理論上不會發生，路由標記為 user("pending")）也一律拒絕
+    if (!principal) {
+      throw new ForbiddenException();
+    }
+    if (principal.role !== "pending") {
+      throw new ConflictException(
+        principal.role === "trainee"
+          ? MSG_TRAINEE_EXISTS
+          : principal.role === "freelanceCoach"
+            ? MSG_TRAINEE_IS_FREELANCE
+            : MSG_TRAINEE_IS_COACH,
+      );
+    }
     try {
-      // 檢查是否已存在相同 socialId 的 Trainee
-      const existingTrainee = await this.traineeRepository.findOne({
-        where: { socialId },
+      return await this.dataSource.transaction(async (manager) => {
+        await lockSocialId(manager, socialId);
+        if (
+          await manager
+            .getRepository(Coach)
+            .exists({ where: { socialId }, withDeleted: true })
+        ) {
+          throw new ConflictException(MSG_TRAINEE_IS_COACH);
+        }
+        if (
+          await manager
+            .getRepository(FreelanceCoach)
+            .exists({ where: { socialId, deletedDate: IsNull() } })
+        ) {
+          throw new ConflictException(MSG_TRAINEE_IS_FREELANCE);
+        }
+        const repository = manager.getRepository(Trainee);
+        if (
+          await repository.exists({ where: { socialId }, withDeleted: true })
+        ) {
+          throw new ConflictException(MSG_TRAINEE_EXISTS);
+        }
+        const saved = await repository.save(
+          repository.create({
+            socialId: socialId,
+            name: body.name,
+            birthday: body.birthday as unknown as Date,
+            gender: body.gender,
+            height: body.height,
+            weight: body.weight,
+            phone: body.phone,
+          }),
+        );
+        return {
+          me: {
+            role: "trainee" as const,
+            traineeId: saved.id,
+            name: saved.name,
+          },
+        };
       });
-
-      if (existingTrainee) {
-        return false;
-      }
-
-      // 建立 Trainee
-      const trainee = this.traineeRepository.create({
-        socialId: socialId,
-        name: body.name,
-        birthday: body.birthday,
-        gender: body.gender,
-        height: body.height,
-        weight: body.weight,
-        phone: body.phone,
-      });
-
-      await this.traineeRepository.save(trainee);
-      return true;
     } catch (error) {
-      console.error("建立 Trainee 時發生錯誤:", error);
-      return false;
+      if (error instanceof HttpException) throw error;
+      if (isLockTimeout(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
+      const info = dbErrorInfo(error);
+      if (
+        info.code === PG_UNIQUE_VIOLATION &&
+        info.constraint === UQ_TRAINEE_SOCIAL_ID
+      ) {
+        throw new ConflictException(MSG_TRAINEE_EXISTS);
+      }
+      this.logDbError("註冊 Trainee 失敗", error);
+      throw new InternalServerErrorException("伺服器發生錯誤，請稍後再試");
     }
   }
 
-  async updateTrainee(id: number, body: TraineeDto): Promise<boolean> {
+  /**
+   * D11：先檢查寫入權限（學員本人、有本人計畫的教練、Founder）。
+   * 只寫入 !== undefined 且 !== null 的欄位：學員登入時前端只送 name、gender、phone、note，
+   * 若把 undefined 也寫入，會清掉既有的生日、身高、體重。
+   * 不接受 socialId、id、deletedDate 或任何關聯。
+   */
+  async updateTrainee(
+    id: number,
+    body: UpdateTraineeDto,
+    principal: Principal,
+  ): Promise<boolean> {
+    await this.access.assertCanWriteTrainee(principal, id);
+    // 學員不能寫入 note（Q20）：整筆請求拒絕，不寫入任何欄位（null 也拒絕）
+    if (body.note !== undefined && !this.access.canWriteNoteField(principal)) {
+      throw new ForbiddenException(MSG_NO_ACCESS);
+    }
     try {
       // 驗證 Trainee 是否存在
       const trainee = await this.traineeRepository.findOne({
@@ -250,40 +569,55 @@ export class DataService {
         return false;
       }
 
-      // 更新 Trainee 資料
-      await this.traineeRepository.update(
-        { id },
-        {
-          name: body.name,
-          birthday: body.birthday,
-          gender: body.gender,
-          height: body.height,
-          weight: body.weight,
-          phone: body.phone,
-          note: body.note,
-        },
-      );
+      // 只寫入「有帶且不是 null」的欄位：undefined 與 null 都不覆寫既有資料
+      const has = (value: unknown): boolean =>
+        value !== undefined && value !== null;
+      const values: Partial<Trainee> = {};
+      if (has(body.name)) values.name = body.name;
+      if (has(body.birthday)) {
+        values.birthday = body.birthday as unknown as Date;
+      }
+      if (has(body.gender)) values.gender = body.gender;
+      if (has(body.height)) values.height = body.height;
+      if (has(body.weight)) values.weight = body.weight;
+      if (has(body.phone)) values.phone = body.phone;
+      if (has(body.note)) values.note = body.note;
+
+      // 沒有任何要更新的欄位：TypeORM 的 update 會因為沒有值而拋錯
+      if (Object.keys(values).length === 0) return true;
+
+      await this.traineeRepository.update({ id }, values);
 
       return true;
     } catch (error) {
-      console.error("更新 Trainee 時發生錯誤:", error);
+      if (error instanceof HttpException) throw error;
+      this.logDbError("更新 Trainee 時發生錯誤:", error);
       return false;
     }
   }
 
-  async createTrainingPlan(body: TrainingPlanDto): Promise<boolean> {
+  /**
+   * D12：團體課程一律不指定教練（忽略 body 的 coach）；
+   * editor 有 principal 時一律用 principal.coachId。
+   */
+  async createTrainingPlan(
+    body: TrainingPlanDto,
+    principal: Principal,
+  ): Promise<boolean> {
+    const editorId = this.requireEditorId(principal);
     try {
       // 驗證相關實體是否存在
       const trainee = await this.traineeRepository.findOneBy({
         id: body.trainee,
       });
       // 團體課程不指定教練，授課教練是看簽到紀錄掛的開課
-      const coach = body.coach
+      const wantsCoach = body.planType !== PlanType.GroupFitness && body.coach;
+      const coach = wantsCoach
         ? await this.coachRepository.findOneBy({ id: body.coach })
         : null;
-      const editor = await this.coachRepository.findOneBy({ id: body.editor });
+      const editor = await this.coachRepository.findOneBy({ id: editorId });
 
-      if (!trainee || !editor || (body.coach && !coach)) {
+      if (!trainee || !editor || (wantsCoach && !coach)) {
         return false;
       }
 
@@ -318,86 +652,147 @@ export class DataService {
 
       return true;
     } catch (error) {
-      console.error("建立 TrainingPlan 時發生錯誤:", error);
+      this.logDbError("建立 TrainingPlan 時發生錯誤:", error);
       return false;
     }
   }
 
+  /**
+   * D13：與 D12 相同的 coach／editor 規則。
+   * 整段在交易內，先以 pessimistic_write 鎖定計畫列（不帶 relations）：
+   * - body.trainee 與計畫目前的學員不同，且計畫底下有任何紀錄（含軟刪除）→ 400；
+   * - 計畫從團課改成其他類型時，同一交易內把該計畫下所有紀錄（含軟刪除）的 openingCourse 清為 null，
+   *   避免日後改回團課時殘留的開課關聯重新生效。
+   */
   async updateTrainingPlan(
     id: number,
     body: TrainingPlanDto,
+    principal: Principal,
   ): Promise<boolean> {
+    const editorId = this.requireEditorId(principal);
     try {
-      // 驗證 TrainingPlan 是否存在
-      const trainingPlan = await this.trainingPlanRepository.findOne({
-        where: { id },
-        relations: ["trainingTimeSlot"],
-      });
-
-      if (!trainingPlan) {
-        return false;
-      }
-
-      // 驗證相關實體是否存在
-      // 團體課程不指定教練，改成團體課程時也要一併清掉原本的教練
-      const coach = body.coach
-        ? await this.coachRepository.findOne({
-            where: { id: body.coach },
-          })
-        : null;
-      const editor = await this.coachRepository.findOne({
-        where: { id: body.editor },
-      });
-
-      if (!editor || (body.coach && !coach)) {
-        return false;
-      }
-
-      // 更新 TrainingPlan 基本資料
-      await this.trainingPlanRepository.update(
-        { id },
-        {
-          planType: body.planType,
-          quota: body.quota,
-          ...(body.note !== undefined && { note: body.note }),
-          coach: coach,
-          editor: editor,
-        },
-      );
-
-      // 處理訓練時段的更新
-      if (body.trainingTimeSlot && body.trainingTimeSlot.length > 0) {
-        // 刪除現有的訓練時段
-        await this.trainingTimeSlotRepository.delete({
-          trainingPlan: { id },
+      return await this.dataSource.transaction(async (manager) => {
+        const planRepository = manager.getRepository(TrainingPlan);
+        const recordRepository = manager.getRepository(TrainingRecord);
+        // 先單獨加鎖（不帶 relations：PostgreSQL 的 FOR UPDATE 不能用在 LEFT JOIN 的可為空側）
+        const locked = await planRepository.findOne({
+          where: { id },
+          lock: { mode: "pessimistic_write" },
+        });
+        if (!locked) {
+          return false;
+        }
+        // 驗證 TrainingPlan 是否存在
+        const trainingPlan = await planRepository.findOne({
+          where: { id },
+          relations: ["trainingTimeSlot", "trainee"],
         });
 
-        // 建立新的訓練時段
-        const trainingTimeSlots = body.trainingTimeSlot.map((timeSlot) =>
-          this.trainingTimeSlotRepository.create({
-            dayOfWeek: timeSlot.dayOfWeek,
-            start: timeSlot.start,
-            end: timeSlot.end,
-            trainingPlan: trainingPlan,
-          }),
+        if (!trainingPlan) {
+          return false;
+        }
+
+        if (body.trainee !== trainingPlan.trainee?.id) {
+          const hasRecords = await recordRepository.exists({
+            where: { trainingPlan: { id } },
+            withDeleted: true,
+          });
+          if (hasRecords) {
+            throw new BadRequestException(MSG_RELATION_MISMATCH);
+          }
+        }
+
+        // 驗證相關實體是否存在
+        // 團體課程不指定教練，改成團體課程時也要一併清掉原本的教練
+        const coachRepository = manager.getRepository(Coach);
+        const wantsCoach =
+          body.planType !== PlanType.GroupFitness && body.coach;
+        const coach = wantsCoach
+          ? await coachRepository.findOne({
+              where: { id: body.coach },
+            })
+          : null;
+        const editor = await coachRepository.findOne({
+          where: { id: editorId },
+        });
+
+        if (!editor || (wantsCoach && !coach)) {
+          return false;
+        }
+
+        // 更新 TrainingPlan 基本資料
+        await planRepository.update(
+          { id },
+          {
+            planType: body.planType,
+            quota: body.quota,
+            ...(body.note !== undefined && { note: body.note }),
+            coach: coach,
+            editor: editor,
+          },
         );
 
-        // 儲存新的訓練時段
-        await this.trainingTimeSlotRepository.save(trainingTimeSlots);
-      }
+        // 團課改成其他類型：清掉該計畫下所有紀錄（含軟刪除）殘留的開課
+        if (
+          trainingPlan.planType === PlanType.GroupFitness &&
+          body.planType !== PlanType.GroupFitness
+        ) {
+          await recordRepository.update(
+            { trainingPlan: { id } },
+            { openingCourse: null },
+          );
+        }
 
-      return true;
+        // 處理訓練時段的更新
+        if (body.trainingTimeSlot && body.trainingTimeSlot.length > 0) {
+          const slotRepository = manager.getRepository(TrainingTimeSlot);
+          // 刪除現有的訓練時段
+          await slotRepository.delete({
+            trainingPlan: { id },
+          });
+
+          // 建立新的訓練時段
+          const trainingTimeSlots = body.trainingTimeSlot.map((timeSlot) =>
+            slotRepository.create({
+              dayOfWeek: timeSlot.dayOfWeek,
+              start: timeSlot.start,
+              end: timeSlot.end,
+              trainingPlan: trainingPlan,
+            }),
+          );
+
+          // 儲存新的訓練時段
+          await slotRepository.save(trainingTimeSlots);
+        }
+
+        return true;
+      });
     } catch (error) {
-      console.error("更新 TrainingPlan 時發生錯誤:", error);
+      // 400 不可被吞成 false；拿不到鎖回 503
+      if (error instanceof HttpException) throw error;
+      if (isLockTimeout(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
+      this.logDbError("更新 TrainingPlan 時發生錯誤:", error);
       return false;
     }
   }
 
-  async getTrainingRecords(body: GetTrainingRecordDto): Promise<{
-    data: TrainingRecord[];
+  /**
+   * D14：先檢查讀取權限（學員只能讀自己、教練須在 coachReadScope 內）。
+   * 一般教練在查詢層用 recordBelongsToCoach 過濾，**之後**才計數與分頁，
+   * 因此 totalPages 只反映可見的紀錄，也不會出現「某頁為空但仍有下一頁」。
+   * Founder 與學員本人維持現行查詢。
+   */
+  async getTrainingRecords(
+    body: GetTrainingRecordDto,
+    principal: Principal,
+  ): Promise<{
+    data: RecordView[];
     totalPages: number;
     currentPage: number;
   }> {
+    await this.access.assertCanReadTrainee(principal, body.trainee);
     try {
       const pageSize = 30;
       const page = body.page || 1;
@@ -415,6 +810,18 @@ export class DataService {
         .orderBy("trainingRecord.createdDate", "DESC")
         .addOrderBy("trainingRecord.id", "DESC");
 
+      if (principal && principal.role === "coach") {
+        queryBuilder.andWhere(
+          recordBelongsToCoachSql(
+            "trainingRecord",
+            "trainingPlan",
+            "openingCourse",
+            "visibleCoachId",
+          ),
+          { visibleCoachId: this.scopeCoachId(principal) },
+        );
+      }
+
       // 取得總筆數
       const totalCount = await queryBuilder.getCount();
 
@@ -422,15 +829,17 @@ export class DataService {
       const totalPages = Math.ceil(totalCount / pageSize);
 
       // 取得分頁資料
-      const data = await queryBuilder.skip(skip).take(pageSize).getMany();
+      const records = await queryBuilder.skip(skip).take(pageSize).getMany();
 
       return {
-        data,
+        data: records.map(toRecordView),
         totalPages,
         currentPage: page,
       };
     } catch (error) {
-      console.error("查詢 TrainingRecord 時發生錯誤:", error);
+      // 403 等 HttpException 不可被吞成空結果
+      if (error instanceof HttpException) throw error;
+      this.logDbError("查詢 TrainingRecord 時發生錯誤:", error);
       return {
         data: [],
         totalPages: 0,
@@ -439,111 +848,233 @@ export class DataService {
     }
   }
 
-  async createTrainingRecord(body: CreateTrainingRecordDto): Promise<boolean> {
+  /**
+   * D15：寫入關聯一致性（違反回 400）——
+   * 計畫必須屬於該學員；只有團課計畫可以指定開課。
+   * 讀取驗證用的 TrainingPlan 與 OpeningCourse 時加 pessimistic_read（FOR SHARE），
+   * 避免驗證通過後、寫入前被其他請求改掉。
+   */
+  async createTrainingRecord(
+    body: CreateTrainingRecordDto,
+    principal: Principal,
+  ): Promise<boolean> {
+    const editorId = this.requireEditorId(principal);
     try {
-      // 驗證相關實體是否存在
-      const [trainee, trainingPlan, editor] = await Promise.all([
-        this.traineeRepository.findOneBy({ id: body.trainee }),
-        this.trainingPlanRepository.findOneBy({ id: body.trainingPlan }),
-        this.coachRepository.findOneBy({ id: body.editor }),
-      ]);
+      return await this.dataSource.transaction(async (manager) => {
+        const planRepository = manager.getRepository(TrainingPlan);
+        // 驗證相關實體是否存在
+        const trainee = await manager
+          .getRepository(Trainee)
+          .findOneBy({ id: body.trainee });
+        // 先單獨加共享鎖（不帶 relations），再另外查學員關聯
+        const lockedPlan = await planRepository.findOne({
+          where: { id: body.trainingPlan },
+          lock: { mode: "pessimistic_read" },
+        });
+        const trainingPlan = lockedPlan
+          ? await planRepository.findOne({
+              where: { id: body.trainingPlan },
+              relations: { trainee: true },
+            })
+          : null;
+        const editor = await manager
+          .getRepository(Coach)
+          .findOneBy({ id: editorId });
 
-      if (!trainee || !trainingPlan || !editor) {
-        return false;
-      }
+        if (!trainee || !trainingPlan || !editor) {
+          return false;
+        }
 
-      // 團體課程要一併掛上開課，教練歸屬才查得到
-      const openingCourse = body.openingCourse
-        ? await this.openingCourseRepository.findOneBy({
-            id: body.openingCourse,
-          })
-        : null;
+        if (trainingPlan.trainee?.id !== trainee.id) {
+          throw new BadRequestException(MSG_RELATION_MISMATCH);
+        }
 
-      if (body.openingCourse && !openingCourse) {
-        return false;
-      }
+        // 團體課程要一併掛上開課，教練歸屬才查得到；非團課不得指定開課
+        let openingCourse: OpeningCourse | null = null;
+        if (body.openingCourse !== null && body.openingCourse !== undefined) {
+          if (trainingPlan.planType !== PlanType.GroupFitness) {
+            throw new BadRequestException(MSG_RELATION_MISMATCH);
+          }
+          openingCourse = await manager.getRepository(OpeningCourse).findOne({
+            where: { id: body.openingCourse },
+            lock: { mode: "pessimistic_read" },
+          });
+          if (!openingCourse) {
+            return false;
+          }
+        }
 
-      // 建立訓練紀錄
-      const trainingRecord = this.trainingRecordRepository.create({
-        trainee: trainee,
-        trainingPlan: trainingPlan,
-        editor: editor,
-        openingCourse: openingCourse,
-        createdDate: body.date || new Date(),
+        // 建立訓練紀錄
+        const recordRepository = manager.getRepository(TrainingRecord);
+        const trainingRecord = recordRepository.create({
+          trainee: trainee,
+          trainingPlan: trainingPlan,
+          editor: editor,
+          openingCourse: openingCourse,
+          createdDate: body.date || new Date(),
+        });
+
+        await recordRepository.save(trainingRecord);
+        return true;
       });
-
-      await this.trainingRecordRepository.save(trainingRecord);
-      return true;
     } catch (error) {
-      console.error("建立 TrainingRecord 時發生錯誤:", error);
+      // 400 不可被吞成 false；拿不到鎖回 503
+      if (error instanceof HttpException) throw error;
+      if (isLockTimeout(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
+      this.logDbError("建立 TrainingRecord 時發生錯誤:", error);
       return false;
     }
   }
 
+  /**
+   * D16：
+   * - 帶了 trainingPlan 時，新計畫必須屬於這筆紀錄原本的學員（否則 400）；
+   * - 沒帶 trainingPlan 時維持原計畫——不得以 undefined 查詢
+   *   （TypeORM 在條件值為 undefined 時會忽略該條件，可能取到任意一筆計畫）；
+   * - 只有團課計畫可以指定開課；目標計畫不是團課而原紀錄有殘留開課、請求又沒帶 openingCourse 時，清為 null；
+   * - 驗證用的 TrainingPlan／OpeningCourse 加 pessimistic_read（FOR SHARE）；拿不到鎖回 503。
+   */
   async updateTrainingRecord(
     id: number,
     body: UpdateTrainingRecordDto,
+    principal: Principal,
   ): Promise<boolean> {
+    const editorId = this.requireEditorId(principal);
     try {
-      // 驗證 TrainingRecord 是否存在
-      const trainingRecord = await this.trainingRecordRepository.findOne({
-        where: { id },
-      });
-
-      if (!trainingRecord) {
-        return false;
-      }
-
-      // 驗證相關實體是否存在
-      const [trainingPlan, editor] = await Promise.all([
-        this.trainingPlanRepository.findOneBy({ id: body.trainingPlan }),
-        this.coachRepository.findOneBy({ id: body.editor }),
-      ]);
-
-      if (!trainingPlan || !editor) {
-        return false;
-      }
-
-      // 開課決定團體課程的授課教練：帶 id 就換綁、帶 null 就解除、沒帶則維持原狀
-      let openingCourse: OpeningCourse | null | undefined;
-      if (body.openingCourse === null) {
-        openingCourse = null;
-      } else if (body.openingCourse !== undefined) {
-        openingCourse = await this.openingCourseRepository.findOneBy({
-          id: body.openingCourse,
+      // 讀取 → 關聯驗證 → 寫入 在同一個交易內，並對目標紀錄加 pessimistic_write 鎖，
+      // 避免驗證通過後、寫入前被其他請求改掉（例如計畫換學員）
+      return await this.dataSource.transaction(async (manager) => {
+        const recordRepository = manager.getRepository(TrainingRecord);
+        // 先單獨加鎖（不帶 relations：PostgreSQL 的 FOR UPDATE 不能用在 LEFT JOIN 的可為空側）
+        const locked = await recordRepository.findOne({
+          where: { id },
+          lock: { mode: "pessimistic_write" },
         });
-
-        if (!openingCourse) {
+        if (!locked) {
           return false;
         }
-      }
+        const trainingRecord = await recordRepository.findOne({
+          where: { id },
+          relations: {
+            trainee: true,
+            trainingPlan: true,
+            openingCourse: true,
+          },
+        });
+        if (!trainingRecord) {
+          return false;
+        }
 
-      // 更新訓練紀錄
-      await this.trainingRecordRepository.update(
-        { id },
-        {
-          trainingPlan: trainingPlan,
-          editor: editor,
-          createdDate: body.date,
-          ...(openingCourse !== undefined
-            ? { openingCourse: openingCourse }
-            : {}),
-        },
-      );
+        let trainingPlan: TrainingPlan | null = trainingRecord.trainingPlan;
+        if (body.trainingPlan !== undefined && body.trainingPlan !== null) {
+          const planRepository = manager.getRepository(TrainingPlan);
+          // 先單獨加共享鎖（不帶 relations），再另外查學員關聯
+          const lockedPlan = await planRepository.findOne({
+            where: { id: body.trainingPlan },
+            lock: { mode: "pessimistic_read" },
+          });
+          const nextPlan = lockedPlan
+            ? await planRepository.findOne({
+                where: { id: body.trainingPlan },
+                relations: { trainee: true },
+              })
+            : null;
+          if (!nextPlan) {
+            return false;
+          }
+          // 任一側沒有學員（null／undefined）一律拒絕，不能讓 undefined !== undefined 放行
+          const nextTraineeId = nextPlan.trainee?.id;
+          const recordTraineeId = trainingRecord.trainee?.id;
+          if (
+            typeof nextTraineeId !== "number" ||
+            typeof recordTraineeId !== "number" ||
+            nextTraineeId !== recordTraineeId
+          ) {
+            throw new BadRequestException(MSG_RELATION_MISMATCH);
+          }
+          trainingPlan = nextPlan;
+        }
 
-      return true;
+        const editor = await manager
+          .getRepository(Coach)
+          .findOneBy({ id: editorId });
+        if (!editor) {
+          return false;
+        }
+
+        // 開課決定團體課程的授課教練：帶 id 就換綁、帶 null 就解除、沒帶則維持原狀
+        let openingCourse: OpeningCourse | null | undefined;
+        if (body.openingCourse === null) {
+          openingCourse = null;
+        } else if (body.openingCourse !== undefined) {
+          openingCourse = await manager.getRepository(OpeningCourse).findOne({
+            where: { id: body.openingCourse },
+            lock: { mode: "pessimistic_read" },
+          });
+
+          if (!openingCourse) {
+            return false;
+          }
+        }
+
+        const isGroupPlan = trainingPlan?.planType === PlanType.GroupFitness;
+        if (openingCourse && !isGroupPlan) {
+          throw new BadRequestException(MSG_RELATION_MISMATCH);
+        }
+        // 目標計畫不是團課、請求沒帶 openingCourse，而紀錄有殘留的開課：直接清為 null（不回 400）
+        if (
+          openingCourse === undefined &&
+          trainingRecord.openingCourse &&
+          !isGroupPlan
+        ) {
+          openingCourse = null;
+        }
+
+        // 更新訓練紀錄：只寫入有帶的欄位（沒帶 date 不得把 createdDate 寫成 undefined／清掉）
+        await recordRepository.update(
+          { id },
+          {
+            ...(body.trainingPlan !== undefined && body.trainingPlan !== null
+              ? { trainingPlan: trainingPlan }
+              : {}),
+            editor: editor,
+            ...(body.date !== undefined && body.date !== null
+              ? { createdDate: body.date }
+              : {}),
+            ...(openingCourse !== undefined
+              ? { openingCourse: openingCourse }
+              : {}),
+          },
+        );
+
+        return true;
+      });
     } catch (error) {
-      console.error("更新 TrainingRecord 時發生錯誤:", error);
+      if (error instanceof HttpException) throw error;
+      if (isLockTimeout(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
+      this.logDbError("更新 TrainingRecord 時發生錯誤:", error);
       return false;
     }
   }
 
-  async deleteTrainingRecord(id: number): Promise<boolean> {
+  async deleteTrainingRecord(
+    id: number,
+    principal: Principal,
+  ): Promise<boolean> {
     try {
-      await this.trainingRecordRepository.softDelete(id);
+      const result = await this.trainingRecordRepository.softDelete({
+        id,
+        deletedDate: IsNull(),
+      });
+      // 只有實際刪除（affected > 0）才記稽核
+      if (result?.affected) this.audit("trainingRecord.delete", principal, id);
       return true;
     } catch (error) {
-      console.error("刪除 TrainingRecord 時發生錯誤:", error);
+      this.logDbError("刪除 TrainingRecord 時發生錯誤:", error);
       return false;
     }
   }
@@ -581,20 +1112,22 @@ export class DataService {
       await this.openingCourseRepository.save(openingCourse);
       return true;
     } catch (error) {
-      console.error("建立 OpeningCourse 時發生錯誤:", error);
+      this.logDbError("建立 OpeningCourse 時發生錯誤:", error);
       return false;
     }
   }
 
-  async getOpeningCourse(): Promise<OpeningCourse[]> {
+  /** D19：只回未刪除的開課，欄位為 OpeningCourseRef + note */
+  async getOpeningCourse(): Promise<OpeningCourseView[]> {
     try {
-      return this.openingCourseRepository
+      const courses = await this.openingCourseRepository
         .createQueryBuilder("openingCourse")
         .leftJoinAndSelect("openingCourse.coach", "coach")
         .orderBy("openingCourse.id", "ASC")
         .getMany();
+      return courses.map(toOpeningCourseView);
     } catch (error) {
-      console.error("查詢 OpeningCourse 時發生錯誤:", error);
+      this.logDbError("查詢 OpeningCourse 時發生錯誤:", error);
       return [];
     }
   }
@@ -628,7 +1161,7 @@ export class DataService {
       });
       return true;
     } catch (error) {
-      console.error("更新 OpeningCourse 時發生錯誤:", error);
+      this.logDbError("更新 OpeningCourse 時發生錯誤:", error);
       return false;
     }
   }
@@ -710,7 +1243,7 @@ export class DataService {
       }));
     } catch (error) {
       // 不吞掉錯誤，避免查詢失敗被誤判成「無上月資料」
-      console.error("查詢教練月度簽到摘要時發生錯誤:", error);
+      this.logDbError("查詢教練月度簽到摘要時發生錯誤:", error);
       throw error;
     }
   }
@@ -858,7 +1391,7 @@ export class DataService {
         ),
       ];
     } catch (error) {
-      console.error("查詢團體課程月度摘要時發生錯誤:", error);
+      this.logDbError("查詢團體課程月度摘要時發生錯誤:", error);
       return [];
     }
   }
@@ -900,12 +1433,15 @@ export class DataService {
         totalSessions: Number(r.totalSessions),
       }));
     } catch (error) {
-      console.error("查詢個人計畫年度總結時發生錯誤:", error);
+      this.logDbError("查詢個人計畫年度總結時發生錯誤:", error);
       return [];
     }
   }
 
-  async getCoachYearlySummary(coachId: number): Promise<{
+  async getCoachYearlySummary(
+    coachId: number,
+    principal: Principal,
+  ): Promise<{
     privateTraining: {
       year: string;
       totalAttendees: number;
@@ -917,6 +1453,7 @@ export class DataService {
       totalSessions: number;
     }[];
   }> {
+    this.access.assertCanAccessCoach(principal, coachId);
     try {
       const [privateTraining, groupFitness] = await Promise.all([
         this.trainingPlanRepository.query(
@@ -949,6 +1486,7 @@ export class DataService {
             AND trainingPlan."planType" = 'GroupFitness'
             AND trainingRecord."deletedDate" IS NULL
             AND trainingPlan."deletedDate" IS NULL
+            AND openingCourse."deletedDate" IS NULL
           GROUP BY DATE_TRUNC('year', trainingRecord."createdDate" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Taipei')
           ORDER BY "year" DESC
           `,
@@ -969,7 +1507,7 @@ export class DataService {
         })),
       };
     } catch (error) {
-      console.error("查詢教練年度總結時發生錯誤:", error);
+      this.logDbError("查詢教練年度總結時發生錯誤:", error);
       return { privateTraining: [], groupFitness: [] };
     }
   }
@@ -1012,71 +1550,267 @@ export class DataService {
         totalSessions: Number(r.totalSessions),
       }));
     } catch (error) {
-      console.error("查詢團體課程年度總結時發生錯誤:", error);
+      this.logDbError("查詢團體課程年度總結時發生錯誤:", error);
       return [];
     }
   }
 
+  /**
+   * 上傳報表：使用隨機後綴的檔名（網址不可預測），上傳成功後清除同月份、同名稱的舊版本。
+   * 清除失敗只記 log，不影響結果。
+   */
+  private async uploadReport(
+    month: string,
+    name: string,
+    pdf: Buffer,
+  ): Promise<string> {
+    const base = `${month}_${name}`;
+
+    // 先收集既有版本，再上傳：只刪除這個集合，避免同時重新產生時互刪對方剛上傳的檔案
+    let existing: string[] = [];
+    let collected = true;
+    try {
+      existing = await this.collectReportVersions(base);
+    } catch {
+      collected = false;
+      // 不輸出原始錯誤物件
+      this.logger.warn("report:cleanup failed");
+    }
+
+    const { url } = await put(`${base}.pdf`, pdf, {
+      access: "public",
+      addRandomSuffix: true,
+      cacheControlMaxAge: 60, // 縮短快取，避免重新產生後仍下載到舊報表
+    });
+
+    if (collected && existing.length > 0) {
+      try {
+        // 新檔案不可能在 existing 內，但仍保險排除
+        const stale = existing.filter((u) => u !== url);
+        if (stale.length > 0) await del(stale);
+      } catch {
+        this.logger.warn("report:cleanup failed");
+      }
+    }
+    return url;
+  }
+
+  /** 列出 `<base>` 的所有既有版本網址；分頁有上限，cursor 重複或為空時停止 */
+  private async collectReportVersions(base: string): Promise<string[]> {
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < BLOB_LIST_MAX_PAGES; page++) {
+      const result = await list({ prefix: base, cursor });
+      for (const blob of result.blobs) {
+        if (this.isReportVersionOf(base, blob.pathname)) urls.push(blob.url);
+      }
+      if (!result.hasMore || !result.cursor || seen.has(result.cursor)) break;
+      seen.add(result.cursor);
+      cursor = result.cursor;
+    }
+    return urls;
+  }
+
+  /** `<base>.pdf` 或 `<base>-<隨機後綴>.pdf`（只比對同一個名稱，不誤刪其他檔案） */
+  private isReportVersionOf(base: string, pathname: string): boolean {
+    if (pathname === `${base}.pdf`) return true;
+    return (
+      pathname.startsWith(`${base}-`) &&
+      pathname.endsWith(".pdf") &&
+      /^[A-Za-z0-9]+$/.test(pathname.slice(base.length + 1, -".pdf".length))
+    );
+  }
+
+  /**
+   * 上月自由教練場租的原始明細（只含未軟刪除的場租；教練已軟刪除也列入，並標示）。
+   * 月份以 startAt 歸屬（台北時間）。查詢失敗時拋出。
+   */
+  async getVenueRentalMonthlySummary(): Promise<VenueRentalRow[]> {
+    try {
+      const now = new Date();
+      // 台北時間的上個月，換算成 UTC 的半開區間 [from, to)，讓 IDX_VenueRental_startAt 可以使用
+      const lastMonthLabel = dayjs(now)
+        .tz(BUSINESS_TZ)
+        .subtract(1, "month")
+        .format("YYYY-MM");
+      const range = monthRange(lastMonthLabel);
+      const localStart = `("venueRental"."startAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Taipei')`;
+      const raws = await this.venueRentalRepository
+        .createQueryBuilder("venueRental")
+        // join FreelanceCoach 時不過濾 deletedDate；場租本身的軟刪除另外明確排除
+        .withDeleted()
+        .innerJoin("venueRental.freelanceCoach", "coach")
+        .where(
+          `"venueRental"."startAt" >= :from AND "venueRental"."startAt" < :to`,
+          { from: range.from, to: range.to },
+        )
+        .andWhere(`"venueRental"."deletedDate" IS NULL`)
+        .select("coach.id", "coachId")
+        .addSelect("coach.name", "coachName")
+        .addSelect(`"coach"."deletedDate" IS NOT NULL`, "coachDeleted")
+        .addSelect("venueRental.startAt", "startAt")
+        .addSelect("venueRental.endAt", "endAt")
+        .addSelect(
+          `(EXTRACT(EPOCH FROM ("venueRental"."endAt" - "venueRental"."startAt")) / 60)::int`,
+          "minutes",
+        )
+        .addSelect("venueRental.status", "status")
+        .addSelect(`(${NO_SHOW_SQL})`, "isNoShow")
+        .addSelect("venueRental.checkedInAt", "checkedInAt")
+        .addSelect(
+          `TO_CHAR(DATE_TRUNC('month', ${localStart}), 'YYYY-MM')`,
+          "month",
+        )
+        .setParameter("now", now)
+        .orderBy("coach.name", "ASC")
+        .addOrderBy("coach.id", "ASC")
+        .addOrderBy("venueRental.startAt", "ASC")
+        .getRawMany<VenueRentalRow>();
+
+      return raws.map((raw) => ({
+        ...raw,
+        // 統一成 Date（不同驅動 / mock 可能回傳字串）
+        startAt: new Date(raw.startAt),
+        endAt: new Date(raw.endAt),
+        checkedInAt: raw.checkedInAt ? new Date(raw.checkedInAt) : null,
+        coachId: Number(raw.coachId),
+        minutes: Number(raw.minutes),
+        coachDeleted: Boolean(raw.coachDeleted),
+        isNoShow: Boolean(raw.isNoShow),
+      }));
+    } catch (error) {
+      // 不吞掉錯誤，避免查詢失敗被誤判成「無上月資料」
+      this.logger.error(
+        `report:venueRental query failed ${JSON.stringify(dbErrorInfo(error))}`,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * 產生並上傳上月的三份報表。三份報表互相隔離（Promise.allSettled）：
+   * - 全部成功且都沒有資料 → null
+   * - 全部失敗 → 拋出
+   * - 部分失敗 → 回傳成功的部分，失敗的名稱放在 failed（不得回傳 null）
+   */
   async generateMonthlySummaryPdfs(): Promise<{
     month: string;
     uploads: { label: string; url: string }[];
+    failed: string[];
   } | null> {
-    const [
-      privateTrainingRows,
-      groupFitnessRows,
-      privateTrainingYearly,
-      groupFitnessYearly,
-    ] = await Promise.all([
-      this.getMonthlySummary(),
-      this.getGroupFitnessMonthlySummary(),
-      this.getPrivateTrainingYearlySummary(),
-      this.getGroupFitnessYearlySummary(),
-    ]);
+    const privateLabel = "個人計畫簽到統計";
+    const groupLabel = "團體課程簽到統計";
+    const venueLabel = "自由教練場租統計";
 
-    if (privateTrainingRows.length === 0 && groupFitnessRows.length === 0) {
-      return null;
-    }
+    const reports: {
+      label: string;
+      run: () => Promise<{ month: string; url: string } | null>;
+    }[] = [
+      {
+        label: privateLabel,
+        run: async () => {
+          const [rows, yearly] = await Promise.all([
+            this.getMonthlySummary(),
+            this.getPrivateTrainingYearlySummary(),
+          ]);
+          if (rows.length === 0) return null;
+          const month = rows[0].month;
+          const pdf = await this.pdfService.generateMonthlySummaryPdf(
+            month,
+            rows,
+            yearly,
+          );
+          return {
+            month,
+            url: await this.uploadReport(month, privateLabel, pdf),
+          };
+        },
+      },
+      {
+        label: groupLabel,
+        run: async () => {
+          const [rows, yearly] = await Promise.all([
+            this.getGroupFitnessMonthlySummary(),
+            this.getGroupFitnessYearlySummary(),
+          ]);
+          if (rows.length === 0) return null;
+          const month = rows[0].month;
+          const pdf = await this.pdfService.generateGroupFitnessSummaryPdf(
+            month,
+            rows,
+            yearly,
+          );
+          return {
+            month,
+            url: await this.uploadReport(month, groupLabel, pdf),
+          };
+        },
+      },
+      {
+        label: venueLabel,
+        run: async () => {
+          const rows = await this.getVenueRentalMonthlySummary();
+          // 報表只列已簽到的場租：沒有任何已簽到時不產生
+          if (!rows.some((r) => r.status === VenueRentalStatus.CheckedIn)) {
+            return null;
+          }
+          const month = rows[0].month;
+          const pdf = await this.pdfService.generateVenueRentalSummaryPdf(
+            month,
+            rows,
+          );
+          return {
+            month,
+            url: await this.uploadReport(month, venueLabel, pdf),
+          };
+        },
+      },
+    ];
 
-    const month = privateTrainingRows[0]?.month || groupFitnessRows[0]?.month;
+    const settled = await Promise.allSettled(reports.map((r) => r.run()));
+
     const uploads: { label: string; url: string }[] = [];
+    const failed: string[] = [];
+    let month: string | null = null;
+    let firstReason: unknown;
+    settled.forEach((result, index) => {
+      const { label } = reports[index];
+      if (result.status === "rejected") {
+        failed.push(label);
+        firstReason ??= result.reason;
+        // 只記分類代碼，不輸出原始錯誤物件
+        this.logger.error(
+          `report:${label} failed ${JSON.stringify(dbErrorInfo(result.reason))}`,
+        );
+      } else if (result.value) {
+        month ??= result.value.month;
+        uploads.push({ label, url: result.value.url });
+      }
+    });
 
-    if (privateTrainingRows.length > 0) {
-      const pdf = await this.pdfService.generateMonthlySummaryPdf(
-        month,
-        privateTrainingRows,
-        privateTrainingYearly,
-      );
-      const { url } = await put(`${month}_個人計畫簽到統計.pdf`, pdf, {
-        access: "public",
-        allowOverwrite: true,
-        cacheControlMaxAge: 60, // 縮短快取，避免重新產生後仍下載到舊報表
-      });
-      uploads.push({ label: "個人計畫簽到統計", url });
-    }
+    if (failed.length === reports.length) throw firstReason;
+    if (failed.length === 0 && uploads.length === 0) return null;
 
-    if (groupFitnessRows.length > 0) {
-      const pdf = await this.pdfService.generateGroupFitnessSummaryPdf(
-        month,
-        groupFitnessRows,
-        groupFitnessYearly,
-      );
-      const { url } = await put(`${month}_團體課程簽到統計.pdf`, pdf, {
-        access: "public",
-        allowOverwrite: true,
-        cacheControlMaxAge: 60, // 縮短快取，避免重新產生後仍下載到舊報表
-      });
-      uploads.push({ label: "團體課程簽到統計", url });
-    }
-
-    return { month, uploads };
+    // 沒有任何成功的報表可以決定月份時，退回台北時間的上個月
+    month ??= dayjs().tz(BUSINESS_TZ).subtract(1, "month").format("YYYY-MM");
+    return { month, uploads, failed };
   }
 
-  async deleteOpeningCourse(id: number): Promise<boolean> {
+  async deleteOpeningCourse(
+    id: number,
+    principal: Principal,
+  ): Promise<boolean> {
     try {
-      await this.openingCourseRepository.softDelete(id);
+      const result = await this.openingCourseRepository.softDelete({
+        id,
+        deletedDate: IsNull(),
+      });
+      // 只有實際刪除（affected > 0）才記稽核
+      if (result?.affected) this.audit("openingCourse.delete", principal, id);
       return true;
     } catch (error) {
-      console.error("刪除 OpeningCourse 時發生錯誤:", error);
+      this.logDbError("刪除 OpeningCourse 時發生錯誤:", error);
       return false;
     }
   }

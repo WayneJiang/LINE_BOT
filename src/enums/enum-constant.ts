@@ -26,3 +26,8 @@ export enum CoachType {
   Partner = "Partner",
   Team = "Team",
 }
+
+export enum VenueRentalStatus {
+  Reserved = "Reserved", // 已預約；超過簽到時間窗即推導為「未到」
+  CheckedIn = "CheckedIn", // 已簽到（已確認）
+}

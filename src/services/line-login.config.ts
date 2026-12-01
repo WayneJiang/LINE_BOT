@@ -1,5 +1,8 @@
 import { ConfigService } from "@nestjs/config";
 
+/** LINE Login channel secret 的設定名稱（供其他 secret 的重複檢查共用） */
+export const LINE_LOGIN_SECRET_NAME = "LINE_LOGIN_SECRET";
+
 export interface LineLoginConfig {
   channelId: string;
   channelSecret: string;
@@ -62,7 +65,7 @@ export function readLineLoginConfig(
   configService: ConfigService,
 ): LineLoginConfigResult {
   const channelId = readString(configService, "LINE_LOGIN_CHANNEL_ID");
-  const channelSecret = readString(configService, "LINE_LOGIN_SECRET");
+  const channelSecret = readString(configService, LINE_LOGIN_SECRET_NAME);
   const redirectUris = readString(configService, "LINE_LOGIN_REDIRECT_URIS")
     .split(",")
     .map((s) => s.trim())

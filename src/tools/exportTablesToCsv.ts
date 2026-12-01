@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import dataSource from "../../database/ormconfig";
+import { exportColumns } from "./csv-columns";
 
 /**
  * 將資料庫中的每張資料表匯出為對應名稱的 CSV 檔案
@@ -50,8 +51,8 @@ export async function exportTablesToCsv(
           continue;
         }
 
-        // 取得欄位名稱
-        const columns = Object.keys(data[0]);
+        // 取得欄位名稱（排除 inviteToken 等敏感欄位）
+        const columns = exportColumns(data[0]);
 
         // 建立 CSV 內容
         let csvContent = "";

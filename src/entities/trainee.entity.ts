@@ -42,6 +42,10 @@ export class Trainee {
   @Column({ default: "" })
   note: string;
 
+  /** LINE 登入時由後端寫入的顯示名稱；只給 coach／founder 看，可為 NULL（尚未取得） */
+  @Column({ type: "varchar", length: 100, nullable: true })
+  lineDisplayName: string | null;
+
   @CreateDateColumn()
   createdDate: Date;
 

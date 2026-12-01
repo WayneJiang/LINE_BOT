@@ -5,6 +5,16 @@ import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import timezone from "dayjs/plugin/timezone";
 
+import { VenueRentalStatus } from "../enums/enum-constant";
+import {
+  VenueRentalCoachSummary,
+  VenueRentalRow,
+  formatHours,
+  summarizeVenueRentals,
+  totalsOf,
+} from "../utils/venue-rental-summary";
+import { BUSINESS_TZ } from "../utils/rental-time";
+
 dayjs.extend(utc);
 dayjs.extend(timezone);
 
@@ -58,6 +68,8 @@ const PLAN_TYPE_LABEL: Record<string, string> = {
   SemiPrivate: "個人小班",
   GroupFitness: "團體課程",
 };
+
+const WEEKDAY_LABEL = ["日", "一", "二", "三", "四", "五", "六"];
 
 /** 版面常數集中管理，避免各處魔術數字對不上 */
 const LAYOUT = {
@@ -707,5 +719,127 @@ export class PdfService {
         `「${year} 年學員」為各教練服務的不重複人數相加；` +
         "「未指定課程」為簽到時未選擇課程的紀錄，需補登後才能歸入正確課程。",
     );
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 自由教練場租
+   * ------------------------------------------------------------------ */
+
+  /**
+   * 自由教練場租月報：只列出已簽到的場租（未到、尚未簽到都不列入）。
+   * 時間一律以台北時間格式化（DB 內為 UTC）。
+   */
+  async generateVenueRentalSummaryPdf(
+    month: string,
+    rows: VenueRentalRow[],
+  ): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const pdfDocument = this.createDocument();
+      const chunks: Buffer[] = [];
+      pdfDocument.on("data", (chunk: Buffer) => chunks.push(chunk));
+      pdfDocument.on("end", () => resolve(Buffer.concat(chunks)));
+      pdfDocument.on("error", reject);
+
+      const period = this.formatPeriod(month);
+      const summaries = summarizeVenueRentals(
+        rows.filter((row) => row.status === VenueRentalStatus.CheckedIn),
+      );
+
+      this.drawVenueOverview(pdfDocument, period, summaries);
+
+      const columns: TableColumn[] = [
+        { header: "日期", ratio: 0.18, align: "center" },
+        { header: "星期", ratio: 0.12, align: "center" },
+        { header: "時段", ratio: 0.28, align: "center" },
+        { header: "時數", ratio: 0.16, align: "center" },
+        { header: "簽到時間", ratio: 0.26, align: "center" },
+      ];
+
+      for (const summary of summaries) {
+        pdfDocument.addPage();
+        const name = this.venueCoachLabel(summary);
+        const title = `${name} — 自由教練場租${summary.coachDeleted ? "（已刪除）" : ""}`;
+        let y = this.drawPageHeader(pdfDocument, title, period);
+
+        const body = summary.items.map((item) => {
+          const start = dayjs(item.row.startAt).tz(BUSINESS_TZ);
+          const end = dayjs(item.row.endAt).tz(BUSINESS_TZ);
+          return [
+            start.format("MM/DD"),
+            WEEKDAY_LABEL[start.day()],
+            `${start.format("HH:mm")}~${end.format("HH:mm")}`,
+            formatHours(item.row.minutes),
+            item.row.checkedInAt
+              ? dayjs(item.row.checkedInAt).tz(BUSINESS_TZ).format("HH:mm")
+              : "",
+          ];
+        });
+
+        y = this.drawTable(pdfDocument, columns, body, y, (document) =>
+          this.drawPageHeader(document, title, period),
+        );
+        this.drawSummaryBar(
+          pdfDocument,
+          y + 10,
+          `本月合計 ｜ 已簽到 ${summary.checkedInCount} 次 ｜ ${formatHours(summary.checkedInMinutes)} 小時`,
+        );
+      }
+
+      this.drawFooters(pdfDocument, this.formatGeneratedAt());
+      pdfDocument.end();
+    });
+  }
+
+  private drawVenueOverview(
+    pdfDocument: Pdf,
+    period: string,
+    summaries: VenueRentalCoachSummary[],
+  ): void {
+    const title = "自由教練場租統計";
+    const totals = totalsOf(summaries);
+    let y = this.drawPageHeader(pdfDocument, title, period);
+
+    y = this.drawStatCards(pdfDocument, y, [
+      { label: "教練", value: `${totals.coachCount} 位` },
+      { label: "已簽到", value: `${totals.checkedInCount} 次` },
+      {
+        label: "已簽到時數",
+        value: `${formatHours(totals.checkedInMinutes)} 小時`,
+      },
+    ]);
+
+    const columns: TableColumn[] = [
+      { header: "教練", ratio: 0.5 },
+      { header: "已簽到次數", ratio: 0.25, align: "center" },
+      { header: "已簽到時數", ratio: 0.25, align: "center" },
+    ];
+
+    const body = summaries.map((summary) => [
+      this.venueCoachLabel(summary) +
+        (summary.coachDeleted ? "（已刪除）" : ""),
+      String(summary.checkedInCount),
+      formatHours(summary.checkedInMinutes),
+    ]);
+    body.push([
+      "合計",
+      String(totals.checkedInCount),
+      formatHours(totals.checkedInMinutes),
+    ]);
+
+    this.drawTable(pdfDocument, columns, body, y + 16, (document) =>
+      this.drawPageHeader(document, title, period),
+    );
+  }
+
+  /** 先截斷名稱，再附上（#id）：後綴不會被截掉 */
+  private venueCoachLabel(summary: VenueRentalCoachSummary): string {
+    const name = this.truncateText(summary.coachName, 24);
+    return summary.duplicateName ? `${name}（#${summary.coachId}）` : name;
+  }
+
+  /** 超過 `max` 個 code point 時截斷並加上「…」 */
+  private truncateText(text: string, max: number): string {
+    const chars = Array.from(text);
+    return chars.length > max ? `${chars.slice(0, max).join("")}…` : text;
   }
 }

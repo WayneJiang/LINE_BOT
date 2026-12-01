@@ -51,6 +51,15 @@ const dto = (extra: Record<string, string> = {}) => ({
   ...extra,
 });
 
+// /verify 回 200 時 LINE 會帶的 id_token claims（T16 起本地會再比對）
+const claims = (extra: Record<string, unknown> = {}) => ({
+  iss: "https://access.line.me",
+  aud: "test-channel-id",
+  exp: Math.floor(Date.now() / 1000) + 3600,
+  nonce: NONCE,
+  ...extra,
+});
+
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), {
     status,
@@ -79,7 +88,9 @@ describe("LineLoginService", () => {
     it("回傳 userId 與 displayName，nonce 原樣傳給 /verify", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name: "Tester" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: FAKE_UID, name: "Tester" }),
+        );
 
       const result = await makeService().exchange(dto());
       expect(result).toEqual({ userId: FAKE_UID, displayName: "Tester" });
@@ -100,7 +111,7 @@ describe("LineLoginService", () => {
     it("缺少 name 時 displayName 為空字串", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID }));
+        .mockResolvedValueOnce(json(200, { ...claims(), sub: FAKE_UID }));
       const result = await makeService().exchange(dto());
       expect(result.displayName).toBe("");
     });
@@ -123,7 +134,9 @@ describe("LineLoginService", () => {
     it("非 production 允許 localhost", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name: "T" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: FAKE_UID, name: "T" }),
+        );
       await expect(
         makeService().exchange(
           dto({ redirectUri: "http://localhost:5173/line-callback" }),
@@ -201,7 +214,9 @@ describe("LineLoginService", () => {
       async (nodeEnv) => {
         fetchSpy
           .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-          .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name: "T" }));
+          .mockResolvedValueOnce(
+            json(200, { ...claims(), sub: FAKE_UID, name: "T" }),
+          );
         await expect(
           makeService({ NODE_ENV: nodeEnv }).exchange(
             dto({ redirectUri: "http://localhost:5173/line-callback" }),
@@ -253,7 +268,9 @@ describe("LineLoginService", () => {
     it("production 的 https 名單可用", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name: "T" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: FAKE_UID, name: "T" }),
+        );
       await expect(
         makeService({
           NODE_ENV: "production",
@@ -323,7 +340,9 @@ describe("LineLoginService", () => {
     it("sub 前後空白會被 trim", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: `  ${FAKE_UID} `, name: "T" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: `  ${FAKE_UID} `, name: "T" }),
+        );
       const result = await makeService().exchange(dto());
       expect(result.userId).toBe(FAKE_UID);
     });
@@ -331,7 +350,9 @@ describe("LineLoginService", () => {
     it("sub 無效只記錄 verify invalid sub", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: "not-a-real-id" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: "not-a-real-id" }),
+        );
       const warn = jest.spyOn(Logger.prototype, "warn");
       await expect(makeService().exchange(dto())).rejects.toThrow(
         BadGatewayException,
@@ -342,7 +363,9 @@ describe("LineLoginService", () => {
     it("fetch 帶有 redirect: error", async () => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name: "T" }));
+        .mockResolvedValueOnce(
+          json(200, { ...claims(), sub: FAKE_UID, name: "T" }),
+        );
       await makeService().exchange(dto());
       const calls = fetchSpy.mock.calls as Array<[string, RequestInit]>;
       expect(calls[0][1].redirect).toBe("error");
@@ -440,10 +463,133 @@ describe("LineLoginService", () => {
     ])("/verify sub 無效 %j -> 502", async (body) => {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, body));
+        .mockResolvedValueOnce(json(200, { ...claims(), ...body }));
       await expect(makeService().exchange(dto())).rejects.toThrow(
         BadGatewayException,
       );
+    });
+  });
+
+  describe("id_token claims 的本地檢查（T16）", () => {
+    const verifyWith = (body: Record<string, unknown>) =>
+      fetchSpy
+        .mockResolvedValueOnce(json(200, { id_token: "idt" }))
+        .mockResolvedValueOnce(json(200, body));
+
+    const rejects401 = async () => {
+      const err: unknown = await makeService()
+        .exchange(dto())
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UnauthorizedException);
+      return err as UnauthorizedException;
+    };
+
+    it("全部相符時成功", async () => {
+      verifyWith({ ...claims(), sub: FAKE_UID, name: "T" });
+      await expect(makeService().exchange(dto())).resolves.toEqual({
+        userId: FAKE_UID,
+        displayName: "T",
+      });
+    });
+
+    it("沒有 nonce claim -> 401，且不回傳 userId", async () => {
+      const body: Record<string, unknown> = { ...claims(), sub: FAKE_UID };
+      delete body.nonce;
+      verifyWith(body);
+      const err = await rejects401();
+      expect(JSON.stringify(err.getResponse())).not.toContain(FAKE_UID);
+    });
+
+    it.each([
+      ["同長度、不同內容", "B".repeat(43)],
+      ["不同長度", "A".repeat(42)],
+      ["不是字串", 123],
+      ["多位元組字元且字串長度剛好 43", "é".repeat(43)],
+    ])("nonce 不符（%s）-> 401（不是 500）", async (_n, nonce) => {
+      verifyWith({ ...claims({ nonce }), sub: FAKE_UID });
+      await rejects401();
+    });
+
+    it.each([
+      ["aud 與 channelId 不同", "other-channel"],
+      ["aud 是陣列", ["test-channel-id"]],
+      ["aud 缺少", undefined],
+    ])("%s -> 401", async (_n, aud) => {
+      verifyWith({ ...claims({ aud }), sub: FAKE_UID });
+      await rejects401();
+    });
+
+    it.each([["https://evil.test"], [undefined], [["https://access.line.me"]]])(
+      "iss 不是 LINE（%j）-> 401",
+      async (iss) => {
+        verifyWith({ ...claims({ iss }), sub: FAKE_UID });
+        await rejects401();
+      },
+    );
+
+    it.each([
+      ["缺少", undefined],
+      ["字串", String(Math.floor(Date.now() / 1000) + 3600)],
+      ["小數", Math.floor(Date.now() / 1000) + 3600.5],
+      ["已過期", Math.floor(Date.now() / 1000) - 1],
+      ["剛好現在", Math.floor(Date.now() / 1000)],
+    ])("exp %s -> 401", async (_n, exp) => {
+      verifyWith({ ...claims({ exp }), sub: FAKE_UID });
+      await rejects401();
+    });
+
+    it("exp 剛好比現在晚 1 秒以上仍成功（邊界）", async () => {
+      verifyWith({
+        ...claims({ exp: Math.floor(Date.now() / 1000) + 2 }),
+        sub: FAKE_UID,
+      });
+      await expect(makeService().exchange(dto())).resolves.toEqual({
+        userId: FAKE_UID,
+        displayName: "",
+      });
+    });
+
+    it.each([
+      ["含多位元組字元、字元數 43、byte 數不同", "é".repeat(42) + "A"],
+      ["全形字元", "Ａ".repeat(43)],
+    ])("nonce %s -> 401（不拋 RangeError）", async (_n, nonce) => {
+      verifyWith({ ...claims({ nonce }), sub: FAKE_UID });
+      await rejects401();
+    });
+
+    it.each([[null], [[]], ["str"], [7]])(
+      "assertIdTokenClaims 收到非物件 body（%j）-> 401，不是 TypeError",
+      (body) => {
+        const svc = makeService() as unknown as {
+          assertIdTokenClaims: (b: unknown, c: string, n: string) => void;
+        };
+        expect(() =>
+          svc.assertIdTokenClaims(body, "test-channel-id", NONCE),
+        ).toThrow(UnauthorizedException);
+      },
+    );
+
+    it("log 只出現類別字串，不含 nonce、code、userId", async () => {
+      const warn = jest.spyOn(Logger.prototype, "warn");
+      verifyWith({ ...claims({ nonce: "B".repeat(43) }), sub: FAKE_UID });
+      await rejects401();
+      expect(warn).toHaveBeenCalledWith("verify nonce mismatch");
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain("B".repeat(43));
+      expect(logged).not.toContain(NONCE);
+      expect(logged).not.toContain("abc123");
+      expect(logged).not.toContain(FAKE_UID);
+    });
+
+    it.each([
+      ["iss", { iss: "x" }, "verify iss mismatch"],
+      ["aud", { aud: "x" }, "verify aud mismatch"],
+      ["exp", { exp: 1 }, "verify exp invalid"],
+    ])("%s 不符只記錄類別", async (_n, extra, message) => {
+      const warn = jest.spyOn(Logger.prototype, "warn");
+      verifyWith({ ...claims(extra), sub: FAKE_UID });
+      await rejects401();
+      expect(warn).toHaveBeenCalledWith(message);
     });
   });
 
@@ -451,7 +597,7 @@ describe("LineLoginService", () => {
     async function nameFor(name: unknown): Promise<string> {
       fetchSpy
         .mockResolvedValueOnce(json(200, { id_token: "idt" }))
-        .mockResolvedValueOnce(json(200, { sub: FAKE_UID, name }));
+        .mockResolvedValueOnce(json(200, { ...claims(), sub: FAKE_UID, name }));
       return (await makeService().exchange(dto())).displayName;
     }
 
