@@ -15,11 +15,15 @@ export const SOCIAL_ID_BIND_LOCK_NS = 7302;
 export const FOUNDER_CHANGE_LOCK_NS = 7303;
 const FOUNDER_CHANGE_LOCK_KEY = 0;
 
-/** 參數化設定 lock_timeout（第三個參數 true = 只在目前交易內有效，等同 SET LOCAL） */
-async function setLockTimeout(manager: EntityManager): Promise<void> {
-  await manager.query("SELECT set_config('lock_timeout', $1, true)", [
-    LOCK_TIMEOUT,
-  ]);
+/**
+ * 參數化設定 lock_timeout（第三個參數 true = 只在目前交易內有效，等同 SET LOCAL）。
+ * 必須以交易內的 manager 呼叫，而且是交易的第一個查詢。
+ */
+export async function setLockTimeout(
+  manager: EntityManager,
+  timeout: string = LOCK_TIMEOUT,
+): Promise<void> {
+  await manager.query("SELECT set_config('lock_timeout', $1, true)", [timeout]);
 }
 
 /** 在交易內取得「變更 Founder 名單」的鎖（交易結束時自動釋放） */

@@ -1,4 +1,5 @@
-import { dbErrorInfo, isLockTimeout } from "./db-error";
+import { QueryFailedError } from "typeorm";
+import { dbErrorInfo, isLockBusy, isLockTimeout } from "./db-error";
 
 describe("dbErrorInfo", () => {
   it("只取出 code 與 constraint", () => {
@@ -56,5 +57,29 @@ describe("dbErrorInfo", () => {
     expect(info).toEqual({});
     expect(Object.keys(info)).toEqual([]);
     expect(Object.keys(dbErrorInfo({ code: "23505" }))).toEqual(["code"]);
+  });
+});
+
+describe("isLockBusy", () => {
+  it("55P03 與 40P01 視為忙碌", () => {
+    expect(isLockBusy({ code: "55P03" })).toBe(true);
+    expect(isLockBusy({ code: "40P01" })).toBe(true);
+    expect(isLockBusy({ driverError: { code: "40P01" } })).toBe(true);
+  });
+  it("認得 TypeORM QueryFailedError 把 code 放在 driverError.code 的情況", () => {
+    const driverError = Object.assign(new Error("deadlock"), { code: "40P01" });
+    const err = new QueryFailedError("SELECT 1", [], driverError);
+    expect(isLockBusy(err)).toBe(true);
+    const timeout = new QueryFailedError(
+      "SELECT 1",
+      [],
+      Object.assign(new Error("t"), { code: "55P03" }),
+    );
+    expect(isLockBusy(timeout)).toBe(true);
+  });
+  it("其他錯誤與非物件不是", () => {
+    expect(isLockBusy({ code: "23505" })).toBe(false);
+    expect(isLockBusy(null)).toBe(false);
+    expect(isLockBusy(new Error("x"))).toBe(false);
   });
 });

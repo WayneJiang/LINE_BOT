@@ -221,7 +221,7 @@ PG_IMAGE=postgres:18 ./scripts/pull-prod-db.sh
 
 - **教練 / 學員管理**：教練與學員資料，以 LINE `socialId` 綁定身分。
 - **訓練計畫**：方案類型、額度、訓練時段，並記錄開始／結束時間。
-- **簽到紀錄**：學員簽到會扣除計畫額度；額度用完時計畫自動結束。
+- **簽到紀錄**：學員簽到會扣除計畫額度；額度用完後不可再簽到，詳見下方「[簽到額度規則](#簽到額度規則)」。
 - **LINE 訓練簽到**：回覆最多 **5 則** carousel，每則最多 **12 張**、不超過 **50KB**。放不下時最後加一張純文字提示卡「還有（至少）N 個訓練計畫未顯示，請洽教練協助簽到」。今日已結束的團體課排在後面；兩類計畫各最多查 **62 筆**。
 - **開課課程**：團體課程排程（`OpeningCourse`）。
 - **月報 PDF**：個人計畫簽到統計與團體課程簽到統計。每月 1 日由 Vercel Cron 自動產生並推送（見 `vercel.json`），亦可由 LINE 傳送「產生報表」取得。
@@ -233,6 +233,23 @@ PG_IMAGE=postgres:18 ./scripts/pull-prod-db.sh
 - **Webhook 簽章驗證**：`POST /webhook` 會驗證 LINE 簽章。簽章缺少或不正確時回 401；後端簽章設定缺失時回 500。
 - **LINE 登入**：前端把授權碼交給後端 `POST /auth/line-login`，後端換取身分（並本地比對 `nonce`、`aud`、`iss`、`exp`）後簽發 user session（4 小時），回傳 `session`、`me`；Founder 另回傳 `admin`。前端以一次性的隨機 `state` / `nonce` 防止登入 CSRF，並在回呼時驗證。詳見「[身分驗證與授權](#身分驗證與授權)」。
 - **自由教練場租**：Founder 管理自由教練並查看場租紀錄；教練以邀請連結綁定後，可在 LINE 預約與簽到場租。詳見下方「[自由教練場租](#自由教練場租)」。
+
+### 簽到額度規則
+
+- **額度用完後擋下**：LINE 簽到與管理端新增、移動紀錄都會被擋下。LINE 回「此訓練計畫的額度已用完，請洽詢教練」；管理端回 400。
+- **額度下限**：修改額度時，不可調到比已簽到的有效堂數少（管理端回 400「額度不可少於已簽到的 N 堂」）。計畫已超額時，額度不變就可以編輯其他欄位。
+- **額度範圍**：`quota` 為 1～1000 的整數。
+- **`start` 與 `end`**：只看有效計畫底下的有效紀錄，依 `createdDate`（同時間以 id）排序，在新增、移動、刪除紀錄或修改額度時重算。
+  - `start`：第一筆有效紀錄的 `createdDate`；沒有紀錄時為空。
+  - `end`：有效紀錄數達到 `quota` 時，為第 `quota` 筆的 `createdDate`；還沒用完時為空（`quota` ≤ 0 時也為空）。
+  - 已軟刪除的計畫不維護這兩個欄位。
+- **`/again` 確認的有效條件**：同時符合以下三項才會寫入，否則回「簽到確認已失效」：
+  1. 確認卡上的已簽到堂數與目前相同。
+  2. 日期是今天（台灣時間）。
+  3. 今天已有這個計畫的紀錄。
+
+  舊格式的 `/again` 一律不寫入。
+- **鎖與逾時**：簽到與管理端紀錄變更都在交易內先以 `pessimistic_write` 鎖計畫列。取鎖順序為 計畫（id 由小到大）→ 紀錄 → 開課。等待逾時（LINE 1.5 秒、管理端 3 秒）或死結時，LINE 回「系統忙碌，請稍後再試」，管理端回 503。
 
 ### 訓練計畫備註（`note`）
 
@@ -493,6 +510,22 @@ auth | curl -s --config - -X POST https://api-data.line.me/v2/bot/richmenu/<rich
 
 文字與 postback 走同一個處理流程（載入動畫、權限、回覆內容一致）。只有上表四個指令會顯示載入動畫，非指令文字不會；載入動畫失敗只記 warn log `line:loading failed`，指令照常回覆。`menu:` 開頭但不在表內的 data 會被靜默忽略（只記 warn log `line:menu ignored-unknown`）。
 
+#### 簽到 postback（`src/utils/checkin-postback.ts`）
+
+學員訓練簽到卡片的按鈕 data，由 `parseCheckInPostback` 嚴格解析；段數或格式不符時不回覆，只記固定字串 warn log。群組與聊天室中的 postback 一律忽略。
+
+| 動作 | 格式 | 說明 |
+|---|---|---|
+| `debut` | `/debut/{planId}/{openingCourseId}` | 簽到列表卡片的按鈕。私教計畫的 `openingCourseId` 為 `0` |
+| `otherDay` | `/otherDay/{planId}/{openingCourseId}` | 非今日團課的「確定簽到」按鈕 |
+| `again` | `/again/{planId}/{openingCourseId}/{expectedUsed}/{yyyymmdd}` | 重複簽到確認按鈕（新格式）。`expectedUsed` 為產生按鈕當下的已簽到堂數，`yyyymmdd` 為台灣日期 |
+
+- `openingCourseId` 為 `0` 或正整數；只有團課計畫的簽到可以帶開課。`planId` 與 `openingCourseId` 為 1～2147483647 的整數（`0` 只用於 `openingCourseId`）。
+- `expectedUsed` 必須是正整數（不接受 `0`）。
+- **舊格式相容**：
+  - `debut`、`otherDay` 的 3 段式（`/debut/{planId}`）視為 `openingCourseId = 0`。
+  - `again` 的舊格式（`/again/{planId}/{openingCourseId}` 或 `/again/{planId}`）一律不寫入：今天已有紀錄時回新格式的確認，否則回「簽到確認已失效」。
+
 #### 切換為 postback 選單的上線順序
 
 1. 部署後端（同時支援文字與 `menu:` postback，舊選單照常運作）。
@@ -554,6 +587,7 @@ auth | curl -s --config - -X POST https://api-data.line.me/v2/bot/richmenu/<rich
 - `1795700000000-AddInviteTokenToCoach.ts`：`Coach` 新增 `inviteToken`（SHA-256，nullable）；新增 `UQ_Coach_inviteToken`、`UQ_Coach_socialId_active` 兩個部分唯一索引；`socialId` 的 DEFAULT 改為 `''`，不修改既有資料列。**上線前**需先檢查是否有重複的有效 `socialId`（見上方檢查查詢）。
 - `1795800000000-RemoveVenueRentalSource.ts`：移除 `VenueRental.source` 欄位、`VenueRental_source_enum` 型別與 `CHK_VenueRental_walkin_checked`。既有的 WalkIn 紀錄保留為已簽到（`CheckedIn`）；`down()` 無法還原 WalkIn 標記，全部回到 `Reservation`。
 - `1795900000000-AddLineDisplayNameToTrainee.ts`：`Trainee` 新增 `lineDisplayName`（`varchar(100)`，可為 NULL、沒有 DEFAULT）。舊資料不搬移，學員下次 LINE 登入才會填入。`down()` 會**永久刪除**已取得的 LINE 名稱（下次登入可重新取得）。
+- `1796000000000-AddActiveRecordIndexToTrainingRecord.ts`：`TrainingRecord` 新增部分索引 `IDX_TrainingRecord_plan_active`（`trainingPlan`、`createdDate`、`id`，只含未軟刪除的列），供額度計數使用。不使用 `CONCURRENTLY`，建立索引時會短暫阻擋寫入。`down()` 只會 `DROP INDEX`，不影響資料。
 
 - 不要修改已存在的 migration；新變更請用 `npm run typeorm:generate` 或手寫新檔。
 - `down()` 會**永久刪除** `note` 欄位與所有備註資料。
@@ -611,6 +645,48 @@ auth | curl -s --config - -X POST https://api-data.line.me/v2/bot/richmenu/<rich
   - 只剩軟刪除資料的組數（登入會被停用）；
   - 各字串欄位的最大長度（作為 `@MaxLength` 的下限參考）。
   - 有異常時先停下，由管理員決定如何處理。
+
+### 簽到額度防護的部署順序
+
+依序進行，每一步確認後再進行下一步：
+
+1. **備份**正式 DB（平台 snapshot，或 `pg_dump`）。
+2. **索引 migration**：依下方「對正式 DB 執行 Migration」的前綴寫法執行 `typeorm:run`，再以 `typeorm:show` 確認 `1796000000000` 為 `[X]`。
+3. **部署後端**。
+4. **部署前端**（Managment_Web）。
+5. **確認正式流量已全部切到新的 deployment**：
+   - Vercel Production 頁面確認正式網域已指向新 deployment，且沒有啟用 Instant Rollback。
+   - LINE Developers 的 webhook URL 是正式網域，不是某個 deployment 專屬的網址。
+   - 必要時停用或刪除舊的 deployment，等待超過函式的 `maxDuration`，讓舊的 in-flight 請求結束。
+6. **資料修正（離峰時段）**：
+   腳本在 `database/scripts/fix-checkin-quota/`，每個檔案都用 `psql -v ON_ERROR_STOP=1 -f <檔案>` 執行：
+
+   | 檔案 | 用途 |
+   |---|---|
+   | `01-inventory-summary.sql` | 盤點摘要（唯讀），四個數字填進 `04-fix.sql` 的 `exp_*` |
+   | `02-inventory-detail.sql` | 超額計畫明細（唯讀），只有 id、時間與間隔秒數 |
+   | `03-inventory-extra.sql` | quota ≤ 0、疑似連點、quota > 1000（唯讀，只供參考） |
+   | `04-fix.sql` | 修正（單一交易）：建立備份表 `zz_fix_checkin_quota_202612` → 軟刪除連點重複（a1）與超出額度（a2）→ 重算 `start`／`end` |
+   | `05-rollback-precheck.sql` | 回滾前置檢查（唯讀） |
+   | `06-rollback.sql` | 還原 `04` 軟刪除的紀錄並重算 `start`／`end` |
+   | `07-recompute.sql` | 純重算 `start`／`end`（可重複執行；後端回退後重新上線時使用） |
+
+   步驟：
+   - 執行 `01`、`02`，**明細交給使用者確認後才可執行修正**。
+   - 執行前緊接著再備份一次。
+   - 執行 `04`；腳本會自動比對筆數，不符時整體回滾。
+   - 修正後再執行 `01`，四個數字應全為 0。
+
+**資料修正注意事項**
+
+- **備份**：在 `umask 077` 下備份，備份檔 `chmod 600`，放在專案目錄之外（不放在 repo 內，也不同步雲端）。不要把密碼寫在指令中，連線資訊以環境變數或 `~/.pgpass` 提供。確認期結束後刪除備份檔。
+- **修正前**：確認盤點明細已取得使用者同意，尤其是會被軟刪除的紀錄。
+- **影響**：被軟刪除的紀錄會從簽到紀錄、月報與教練年度統計中消失；已產出的 PDF 不會改變，但重新產出時數字會不同。
+- **回滾限制**：
+  - 回退到舊版後端後，舊的 `start`／`end` 邏輯會再次寫錯資料，並且額度檢查與併發保護會一起失效。重新上線新版後，需以純重算 SQL 修正 `start`／`end`。
+  - 修正後的回滾只能還原被軟刪除的紀錄。把 `start`／`end` 寫回修正前的值，只有在修正後沒有新異動時才可使用，而且寫回的是舊的錯誤值。
+  - 備份表在確認期結束後，由人工 `DROP`；在 DROP 之前不要執行 `typeorm:generate`。
+- 索引 migration 的 `typeorm:revert` 只會移除索引，一般情況不需要回滾。
 
 ### 對正式 DB 執行 Migration
 

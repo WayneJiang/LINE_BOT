@@ -6,6 +6,7 @@ import {
   DeleteDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from "typeorm";
 import { Trainee } from "./trainee.entity";
 import { TrainingPlan } from "./training-plan.entity";
@@ -13,6 +14,13 @@ import { Coach } from "./coach.entity";
 import { OpeningCourse } from "./opening-course.entity";
 
 @Entity("TrainingRecord")
+@Index(
+  "IDX_TrainingRecord_plan_active",
+  ["trainingPlan", "createdDate", "id"],
+  {
+    where: '"deletedDate" IS NULL',
+  },
+)
 export class TrainingRecord {
   @PrimaryGeneratedColumn()
   id: number;

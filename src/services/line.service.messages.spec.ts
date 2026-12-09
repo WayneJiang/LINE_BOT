@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- jest mock 的呼叫參數為 any */
+/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- jest mock 的呼叫參數為 any */
 import { ConfigService } from "@nestjs/config";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
@@ -10,6 +10,17 @@ import {
   bulletsOf,
   headerTitleOf,
 } from "../utils/flex-test-helpers";
+import { FakeDb } from "../utils/fake-quota-db";
+
+// 簽到交易內的 plan-quota helper 改用 in-memory 假 DB（見 fake-quota-db.ts）
+jest.mock("../utils/plan-quota", () => {
+  const get =
+    (name: string) =>
+    (...args: unknown[]) =>
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any
+      (globalThis as any).__fakeDb.fakeModule()[name](...args);
+  return new Proxy({}, { get: (_t, prop: string) => get(prop) });
+});
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -91,9 +102,14 @@ describe("LineService 訊息樣式與接線", () => {
   };
   let service: InstanceType<typeof LineService>;
   let logSpy: jest.SpyInstance;
+  let db: FakeDb;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    db = new FakeDb();
+    (globalThis as unknown as { __fakeDb: FakeDb }).__fakeDb = db;
+    db.addPlan({ id: 3, quota: 10, planType: "GroupFitness" });
+    db.trainees.add(1);
     logSpy = jest.spyOn(console, "log").mockImplementation();
     traineeRepo = { findOneBy: jest.fn() };
     planRepo = {
@@ -121,6 +137,10 @@ describe("LineService 訊息樣式與接線", () => {
       recordRepo as never,
       planRepo as never,
       courseRepo as never,
+      {
+        transaction: db.transaction,
+        manager: db.manager({ id: 0, held: new Set(), releases: [] }),
+      } as never,
     );
   });
 
@@ -249,6 +269,7 @@ describe("LineService 訊息樣式與接線", () => {
         recordRepo as never,
         planRepo as never,
         courseRepo as never,
+        {} as never,
       );
       return svc.handleTextMessage({
         type: "message",
@@ -287,6 +308,7 @@ describe("LineService 訊息樣式與接線", () => {
         recordRepo as never,
         planRepo as never,
         courseRepo as never,
+        {} as never,
       );
       await expect(
         svc.handleTextMessage({
@@ -329,7 +351,7 @@ describe("LineService 訊息樣式與接線", () => {
       DayOfWeek.Friday,
       DayOfWeek.Saturday,
     ];
-    const plan = { id: 3, quota: 10 };
+    const plan = { id: 3, quota: 10, planType: "GroupFitness" };
 
     it("非今日課程：/otherDay/... 與 message「訓練簽到」；不寫入紀錄", async () => {
       // 固定為台北時間 2026-12-02（週三）；課程設為週四
@@ -366,15 +388,22 @@ describe("LineService 訊息樣式與接線", () => {
       ]);
       expect(bs[0].color).toBe("#D32F2F");
       expect(bs[1].style).toBe("secondary");
-      expect(recordRepo.save).not.toHaveBeenCalled();
+      expect(db.saveCount).toBe(0);
       assertValidFlex(m as never);
     });
 
-    it("重複簽到：/again/...（danger）與 message「沒事了」（secondary）；不寫入紀錄", async () => {
+    it("重複簽到：/again/{plan}/{course}/{used}/{yyyymmdd}（danger）與 message「沒事了」（secondary）；不寫入紀錄", async () => {
+      jest.useFakeTimers({
+        now: Date.parse("2026-12-07T04:00:00Z"),
+        doNotFake: ["nextTick", "setImmediate", "setTimeout", "setInterval"],
+      });
       traineeRepo.findOneBy.mockResolvedValue({ id: 1 });
       planRepo.findOne.mockResolvedValue(plan);
-      recordRepo.createQueryBuilder.mockReturnValue(builder([], { id: 1 }));
-      await postback("/debut/3");
+      db.addRecord({
+        trainingPlan: 3,
+        createdDate: new Date("2026-12-07T01:00:00Z"),
+      });
+      await postback("/debut/3/0");
       const sent = lastReply();
       expect(sent.messages).toHaveLength(1);
       const m = sent.messages[0] as Flex;
@@ -385,7 +414,11 @@ describe("LineService 訊息樣式與接線", () => {
       ]);
       const bs = buttonsOf(m.contents);
       expect(bs.map((b) => b.action)).toEqual([
-        { type: "postback", label: "了解，再簽到一次", data: "/again/3/0" },
+        {
+          type: "postback",
+          label: "了解，再簽到一次",
+          data: "/again/3/0/1/20261207",
+        },
         { type: "message", label: "沒事了", text: "沒事了" },
       ]);
       expect(bs[0]).toEqual(
@@ -394,15 +427,16 @@ describe("LineService 訊息樣式與接線", () => {
       expect(bs[1]).toEqual(
         expect.objectContaining({ style: "secondary", color: "#EEEEEE" }),
       );
-      expect(recordRepo.save).not.toHaveBeenCalled();
+      expect(db.saveCount).toBe(0);
       assertValidFlex(m as never);
     });
 
-    it("簽到完成：寫入紀錄並回 1 則卡片", async () => {
+    it("簽到完成：寫入紀錄並回 1 則卡片，不呼叫 getProfile", async () => {
       traineeRepo.findOneBy.mockResolvedValue({ id: 1 });
       planRepo.findOne.mockResolvedValue(plan);
-      await postback("/debut/3");
-      expect(recordRepo.save).toHaveBeenCalledTimes(1);
+      await postback("/debut/3/0");
+      expect(db.saveCount).toBe(1);
+      expect(getProfile).not.toHaveBeenCalled();
       const sent = lastReply();
       expect(sent.messages).toHaveLength(1);
       const m = sent.messages[0] as Flex;
@@ -414,33 +448,28 @@ describe("LineService 訊息樣式與接線", () => {
       assertValidFlex(m as never);
     });
 
-    it("日誌不輸出 LINE profile（含 userId 與顯示名稱），也不輸出 reply 回應（T13）", async () => {
-      getProfile.mockResolvedValue({
-        userId: USER_ID,
-        displayName: "顯示名稱",
-      });
+    it("日誌不輸出 userId，也不輸出 reply 回應（T13）", async () => {
       replyMessage.mockResolvedValue({ sentMessages: [{ id: "m1" }] });
       traineeRepo.findOneBy.mockResolvedValue({ id: 1 });
       planRepo.findOne.mockResolvedValue(plan);
-      await postback("/debut/3");
+      await postback("/debut/3/0");
       await text("個人資訊");
       const logged = JSON.stringify(logSpy.mock.calls);
       expect(logged).not.toContain(USER_ID);
-      expect(logged).not.toContain("顯示名稱");
       expect(logged).not.toContain("sentMessages");
     });
 
     it("簽到失敗：找不到計畫／找不到學員", async () => {
       traineeRepo.findOneBy.mockResolvedValue({ id: 1 });
-      planRepo.findOne.mockResolvedValue(null);
-      await postback("/debut/3");
+      db.plans.delete(3);
+      await postback("/debut/3/0");
       let m = lastReply().messages[0] as Flex;
       expect(m.altText).toBe("簽到失敗");
       expect(bulletsOf(m.contents)).toEqual(["找不到可用的訓練計畫"]);
       assertValidFlex(m as never);
 
       traineeRepo.findOneBy.mockResolvedValue(null);
-      await postback("/debut/3");
+      await postback("/debut/3/0");
       m = lastReply().messages[0] as Flex;
       expect(m.altText).toBe("簽到失敗");
       expect(bulletsOf(m.contents)).toEqual(["找不到你的資料"]);

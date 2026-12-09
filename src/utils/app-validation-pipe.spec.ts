@@ -110,7 +110,7 @@ describe("AppValidationPipe：中文訊息", () => {
       TrainingPlanDto,
     );
     expect(out).toEqual(
-      expect.arrayContaining(["堂數為必填", "學員為必填", "教練為必填"]),
+      expect.arrayContaining(["額度為必填", "學員為必填", "教練為必填"]),
     );
     expect(await messagesOf({}, CreateFreelanceRentalDto)).toEqual([
       "教練為必填",

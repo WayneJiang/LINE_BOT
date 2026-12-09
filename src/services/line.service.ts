@@ -4,7 +4,7 @@ import { readWebAppUrl } from "../config/web-app-url.config";
 import { ConfigService } from "@nestjs/config";
 import { messagingApi, webhook } from "@line/bot-sdk";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { DataSource, EntityManager, Repository } from "typeorm";
 import { TrainingRecord } from "src/entities/training-record.entity";
 import { Trainee } from "src/entities/trainee.entity";
 import { TrainingPlan } from "src/entities/training-plan.entity";
@@ -15,7 +15,18 @@ import timezone from "dayjs/plugin/timezone";
 import { DayOfWeek, PlanType } from "src/enums/enum-constant";
 import { DataService } from "src/services/data.service";
 import { toAltText } from "../utils/line-flex";
-import { dbErrorInfo } from "../utils/db-error";
+import { dbErrorInfo, isLockBusy } from "../utils/db-error";
+import { setLockTimeout } from "../utils/bind-lock";
+import {
+  countActiveRecords,
+  lockPlansForUpdate,
+  recomputePlanDates,
+} from "../utils/plan-quota";
+import {
+  CheckInPostback,
+  parseCheckInPostback,
+} from "../utils/checkin-postback";
+import { LINE_USER_ID_PATTERN } from "../utils/line-user-id";
 import { httpErrorInfo, isReplyTokenRejected } from "../utils/http-error";
 import { ReportTimeoutError, withTimeout } from "../utils/with-timeout";
 import {
@@ -27,6 +38,7 @@ import {
   noTrainingPlanMessage,
   notTodayCourseMessage,
   openPageMessage,
+  staleCheckInConfirmMessage,
   trainingPlanBubble,
   trainingPlanMessages,
 } from "../utils/training-flex";
@@ -39,6 +51,18 @@ import { COURSE_SORT_GROUP_SQL, HHMM_SQL_PATTERN } from "../utils/course-sort";
 
 /** 訓練簽到每類計畫最多取 62 筆：最多顯示 5 則 × 12 張 = 60 張（含提示卡），多取到 62 才判斷得出是否超過 */
 const CHECKIN_QUERY_LIMIT = 62;
+
+/** 簽到交易的 lock_timeout：webhook 不宜久等 */
+const CHECKIN_LOCK_TIMEOUT = "1500ms";
+
+type CheckInResult =
+  | { kind: "done" }
+  | { kind: "duplicate"; used: number; date: string }
+  | { kind: "staleConfirm" }
+  | { kind: "quotaExhausted" }
+  | { kind: "planNotFound" }
+  | { kind: "traineeNotFound" }
+  | { kind: "courseNotFound" };
 
 /** 錯誤類型名稱只在符合此格式時才記錄（不記 message） */
 const SAFE_ERROR_NAME = /^[A-Za-z]{1,40}$/;
@@ -78,6 +102,7 @@ export class LineService {
     private trainingPlanRepository: Repository<TrainingPlan>,
     @InjectRepository(OpeningCourse)
     private openingCourseRepository: Repository<OpeningCourse>,
+    private dataSource: DataSource,
   ) {
     const clientConfig = {
       channelAccessToken: readMessagingAccessToken(this.configService),
@@ -326,6 +351,108 @@ export class LineService {
     await this.runMenuCommand(command, event.replyToken, event.source);
   }
 
+  /** 簽到相關回覆：失敗只記 warn（status），不往外拋（commit 之後拋出會被 controller 誤分類） */
+  private async checkInReply(
+    replyToken: string,
+    message: messagingApi.Message,
+    label: string,
+  ): Promise<void> {
+    try {
+      await this.messagingApiClient.replyMessage({
+        replyToken,
+        messages: [message],
+      });
+    } catch (err) {
+      const { status } = httpErrorInfo(err);
+      this.logger.warn(
+        `${label}${status === undefined ? "" : ` status=${status}`}`,
+      );
+    }
+  }
+
+  /**
+   * 交易內的簽到流程（持有計畫列的 FOR UPDATE 鎖）。
+   * 取鎖順序：計畫 → 開課（FOR SHARE）→ 插入紀錄。持鎖期間不呼叫任何 LINE API。
+   */
+  private async checkInInTransaction(
+    manager: EntityManager,
+    postback: CheckInPostback,
+    traineeId: number,
+  ): Promise<CheckInResult> {
+    const { planId, openingCourseId } = postback;
+    await setLockTimeout(manager, CHECKIN_LOCK_TIMEOUT);
+
+    const locked = (await lockPlansForUpdate(manager, [planId])).get(planId);
+    if (!locked || locked.deletedDate) return { kind: "planNotFound" };
+
+    // 交易內重新確認學員與開課仍然有效（findOne 會排除軟刪除）
+    const trainee = await manager.findOne(Trainee, {
+      where: { id: traineeId },
+    });
+    if (!trainee) return { kind: "traineeNotFound" };
+
+    let openingCourse: OpeningCourse | null = null;
+    if (openingCourseId > 0) {
+      // 只有團課計畫可以掛開課；不是團課的計畫帶了課程 id 一律視為課程無效
+      if (locked.planType !== PlanType.GroupFitness) {
+        return { kind: "courseNotFound" };
+      }
+      openingCourse = await manager.findOne(OpeningCourse, {
+        where: { id: openingCourseId },
+        lock: { mode: "pessimistic_read" },
+        loadEagerRelations: false,
+      });
+      if (!openingCourse) return { kind: "courseNotFound" };
+    }
+
+    const used = await countActiveRecords(manager, planId);
+
+    // 當天（台灣時間）是否已有這位學員在這個計畫的紀錄；createdDate 以 UTC 儲存
+    const nowTaipei = dayjs().tz("Asia/Taipei");
+    const todayDash = nowTaipei.format("YYYY-MM-DD");
+    const today = nowTaipei.format("YYYYMMDD");
+    const queryHasToday = async (): Promise<boolean> => {
+      const rows: unknown[] = await manager.query(
+        `SELECT 1 FROM "TrainingRecord" WHERE "trainee" = $1 AND "trainingPlan" = $2 AND "deletedDate" IS NULL AND ("createdDate" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Taipei')::date = $3::date LIMIT 1`,
+        [trainee.id, planId, todayDash],
+      );
+      return rows.length > 0;
+    };
+
+    if (postback.action === "again" && postback.expectedUsed !== null) {
+      // 新格式：先確認這張確認卡仍然有效（失效就說「確認已失效」），再檢查額度
+      if (
+        used !== postback.expectedUsed ||
+        postback.date !== today ||
+        !(await queryHasToday())
+      ) {
+        return { kind: "staleConfirm" };
+      }
+      if (used >= locked.quota) return { kind: "quotaExhausted" };
+    } else {
+      if (used >= locked.quota) return { kind: "quotaExhausted" };
+      const hasToday = await queryHasToday();
+      if (postback.action === "again") {
+        // 舊格式：一律不寫入
+        return hasToday
+          ? { kind: "duplicate", used, date: today }
+          : { kind: "staleConfirm" };
+      }
+      if (hasToday) return { kind: "duplicate", used, date: today };
+    }
+
+    await manager.save(
+      TrainingRecord,
+      manager.create(TrainingRecord, {
+        trainee,
+        trainingPlan: { id: planId } as TrainingPlan,
+        openingCourse,
+      }),
+    );
+    await recomputePlanDates(manager, planId);
+    return { kind: "done" };
+  }
+
   async handlePostBack(event: webhook.PostbackEvent): Promise<void> {
     if (event.type != "postback") {
       return;
@@ -338,155 +465,158 @@ export class LineService {
 
     const replyToken = event.replyToken;
 
-    const data = event.postback.data.split("/");
+    // A. 嚴格解析（失敗只記固定字串，不回覆）
+    const postback = parseCheckInPostback(event.postback?.data);
+    if (!postback) {
+      this.logger.warn("line:checkin ignored-invalid-postback");
+      return;
+    }
 
-    // debut：第一次按簽到；otherDay：已確認要簽別天的課；again：已確認要重複簽到
-    const action = data[1];
-    const debut = action == "debut" || action == "otherDay";
-    const planId = Number(data[2]);
-    const openingCourseId = data[3] ? Number(data[3]) : 0;
+    // B. 只處理一對一聊天與合法的 userId（只使用簽章驗證過的 source.userId）
+    if (event.source?.type !== "user") {
+      this.logger.warn("line:checkin ignored-non-user-source");
+      return;
+    }
+    const socialId = event.source.userId;
+    if (typeof socialId !== "string" || !LINE_USER_ID_PATTERN.test(socialId)) {
+      this.logger.warn("line:checkin ignored-invalid-user");
+      return;
+    }
 
-    await this.messagingApiClient.showLoadingAnimation({
-      chatId: event.source?.userId || "",
-      loadingSeconds: 10,
-    });
+    await this.showLoading(event.source);
 
-    const profile = await this.messagingApiClient.getProfile(
-      event.source?.userId || "",
-    );
-    // 不輸出 LINE profile（含 userId 與顯示名稱）
+    const failed = (
+      reason: Parameters<typeof checkInFailedMessage>[0],
+    ): Promise<void> =>
+      this.checkInReply(
+        replyToken,
+        checkInFailedMessage(reason),
+        "checkin:reply failed",
+      );
 
-    const trainee = await this.traineeRepository.findOneBy({
-      socialId: profile.userId,
-    });
+    // C. 交易外的前置處理（非權威，最終以交易內的結果為準）
+    const trainee = await this.traineeRepository.findOneBy({ socialId });
+    if (!trainee) {
+      await failed("找不到你的資料");
+      return;
+    }
 
-    if (trainee) {
-      const trainingPlan = await this.trainingPlanRepository.findOne({
-        where: { id: Number(planId) },
-        relations: ["coach", "trainee"],
-      });
+    // 計畫與開課只在「debut 且帶課程」時才在交易外預先查詢（用於非今日課程的提醒）；
+    // 其他路徑一律由交易內重新確認，回 planNotFound／courseNotFound
+    const { openingCourseId } = postback;
+    const needPrecheck = postback.action === "debut" && openingCourseId > 0;
+    const trainingPlan = needPrecheck
+      ? await this.trainingPlanRepository.findOne({
+          where: { id: postback.planId },
+        })
+      : null;
+    const openingCourse =
+      needPrecheck && trainingPlan
+        ? await this.openingCourseRepository.findOneBy({
+            id: openingCourseId,
+          })
+        : null;
 
-      if (trainingPlan) {
-        // 取得 OpeningCourse（如果有的話）
-        const openingCourse =
-          openingCourseId > 0
-            ? await this.openingCourseRepository.findOneBy({
-                id: openingCourseId,
-              })
-            : null;
-
-        const nowTaipei = dayjs().tz("Asia/Taipei");
-
-        // 簽到按鈕帶著課程 id，舊訊息裡的按鈕隔天按下去仍然有效。
-        // 允許補簽別天的課，但先提醒並讓學員確認，避免誤按舊訊息簽到錯的課
-        const dayOfWeekLabel: Record<DayOfWeek, string> = {
-          [DayOfWeek.Monday]: "週一",
-          [DayOfWeek.Tuesday]: "週二",
-          [DayOfWeek.Wednesday]: "週三",
-          [DayOfWeek.Thursday]: "週四",
-          [DayOfWeek.Friday]: "週五",
-          [DayOfWeek.Saturday]: "週六",
-          [DayOfWeek.Sunday]: "週日",
-        };
-        const dayOfWeekMap = [
-          DayOfWeek.Sunday,
-          DayOfWeek.Monday,
-          DayOfWeek.Tuesday,
-          DayOfWeek.Wednesday,
-          DayOfWeek.Thursday,
-          DayOfWeek.Friday,
-          DayOfWeek.Saturday,
-        ];
-        if (
-          action == "debut" &&
-          openingCourse &&
-          openingCourse.dayOfWeek !== dayOfWeekMap[nowTaipei.day()]
-        ) {
-          await this.messagingApiClient.replyMessage({
-            replyToken: replyToken,
-            messages: [
-              notTodayCourseMessage(
-                `${openingCourse.name} ${dayOfWeekLabel[openingCourse.dayOfWeek] || openingCourse.dayOfWeek} ${openingCourse.start}~${openingCourse.end}`,
-                `/otherDay/${trainingPlan.id}/${openingCourseId}`,
-              ),
-            ],
-          });
-          return;
-        }
-
-        // 檢查當天（台灣時間）是否已經有這個 TrainingPlan 的 TrainingRecord
-        // createdDate 以 UTC 儲存，要先轉成台灣時間再取日期
-        const existingRecord = await this.trainingRecordRepository
-          .createQueryBuilder("trainingRecord")
-          .leftJoinAndSelect("trainingRecord.trainee", "trainee")
-          .leftJoinAndSelect("trainingRecord.trainingPlan", "trainingPlan")
-          .where("trainee.id = :traineeId", { traineeId: trainee.id })
-          .andWhere("trainingPlan.id = :planId", { planId: trainingPlan.id })
-          .andWhere(
-            `("trainingRecord"."createdDate" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Taipei')::date = :today`,
-            { today: nowTaipei.format("YYYY-MM-DD") },
-          )
-          .getOne();
-
-        if (existingRecord && debut) {
-          await this.messagingApiClient.replyMessage({
-            replyToken: replyToken,
-            messages: [
-              duplicateCheckInMessage(
-                `/again/${trainingPlan.id}/${openingCourseId}`,
-              ),
-            ],
-          });
-          return;
-        }
-
-        await this.trainingRecordRepository.save(
-          this.trainingRecordRepository.create({
-            trainee: trainee,
-            trainingPlan: trainingPlan,
-            openingCourse: openingCourse,
-          }),
-        );
-
-        // 計算已使用的 quota
-        const usedQuota = await this.trainingRecordRepository.count({
-          where: { trainingPlan: { id: trainingPlan.id } },
-        });
-
-        if (trainingPlan.quota - usedQuota === 1) {
-          trainingPlan.end = dayjs().toDate();
-          // 只更新變更的欄位，避免用載入時的舊值覆蓋同時被編輯的備註 / 額度
-          await this.trainingPlanRepository.update(
-            { id: trainingPlan.id },
-            { end: trainingPlan.end },
-          );
-        } else {
-          trainingPlan.start = dayjs().toDate();
-          await this.trainingPlanRepository.update(
-            { id: trainingPlan.id },
-            { start: trainingPlan.start },
-          );
-        }
-
-        await this.messagingApiClient.replyMessage({
-          replyToken: replyToken,
-          messages: [
-            checkInDoneMessage(
-              dayjs().tz("Asia/Taipei").format("YYYY/MM/DD HH:mm:ss"),
-            ),
-          ],
-        });
-      } else {
-        await this.messagingApiClient.replyMessage({
-          replyToken: replyToken,
-          messages: [checkInFailedMessage("找不到可用的訓練計畫")],
-        });
+    // 簽到按鈕帶著課程 id，舊訊息裡的按鈕隔天按下去仍然有效。
+    // 允許補簽別天的課，但先提醒並讓學員確認，避免誤按舊訊息簽到錯的課
+    const dayOfWeekLabel: Record<DayOfWeek, string> = {
+      [DayOfWeek.Monday]: "週一",
+      [DayOfWeek.Tuesday]: "週二",
+      [DayOfWeek.Wednesday]: "週三",
+      [DayOfWeek.Thursday]: "週四",
+      [DayOfWeek.Friday]: "週五",
+      [DayOfWeek.Saturday]: "週六",
+      [DayOfWeek.Sunday]: "週日",
+    };
+    const dayOfWeekMap = [
+      DayOfWeek.Sunday,
+      DayOfWeek.Monday,
+      DayOfWeek.Tuesday,
+      DayOfWeek.Wednesday,
+      DayOfWeek.Thursday,
+      DayOfWeek.Friday,
+      DayOfWeek.Saturday,
+    ];
+    const nowTaipei = dayjs().tz("Asia/Taipei");
+    if (
+      trainingPlan &&
+      trainingPlan.planType === PlanType.GroupFitness &&
+      openingCourse &&
+      openingCourse.dayOfWeek !== dayOfWeekMap[nowTaipei.day()]
+    ) {
+      // 只有這個情況才做非權威的額度預檢，避免使用者按了必定失敗的「確定簽到」
+      const used = await countActiveRecords(
+        this.dataSource.manager,
+        postback.planId,
+      );
+      if (used >= trainingPlan.quota) {
+        await failed("此訓練計畫的額度已用完，請洽詢教練");
+        return;
       }
-    } else {
-      await this.messagingApiClient.replyMessage({
-        replyToken: replyToken,
-        messages: [checkInFailedMessage("找不到你的資料")],
-      });
+      await this.checkInReply(
+        replyToken,
+        notTodayCourseMessage(
+          `${openingCourse.name} ${dayOfWeekLabel[openingCourse.dayOfWeek] || openingCourse.dayOfWeek} ${openingCourse.start}~${openingCourse.end}`,
+          `/otherDay/${postback.planId}/${openingCourseId}`,
+        ),
+        "checkin:reply failed",
+      );
+      return;
+    }
+
+    // D. 交易（鎖計畫列 → 計數 → 檢查額度 → 寫入 → 重算 start／end）
+    let result: CheckInResult;
+    try {
+      result = await this.dataSource.transaction((manager) =>
+        this.checkInInTransaction(manager, postback, trainee.id),
+      );
+    } catch (err) {
+      if (isLockBusy(err)) {
+        await failed("系統忙碌，請稍後再試");
+        return;
+      }
+      throw err;
+    }
+
+    // E. commit 之後才回覆
+    switch (result.kind) {
+      case "done":
+        await this.checkInReply(
+          replyToken,
+          checkInDoneMessage(
+            dayjs().tz("Asia/Taipei").format("YYYY/MM/DD HH:mm:ss"),
+          ),
+          "checkin:reply failed after commit",
+        );
+        return;
+      case "duplicate":
+        await this.checkInReply(
+          replyToken,
+          duplicateCheckInMessage(
+            `/again/${postback.planId}/${openingCourseId}/${result.used}/${result.date}`,
+          ),
+          "checkin:reply failed",
+        );
+        return;
+      case "staleConfirm":
+        await this.checkInReply(
+          replyToken,
+          staleCheckInConfirmMessage(),
+          "checkin:reply failed",
+        );
+        return;
+      case "quotaExhausted":
+        await failed("此訓練計畫的額度已用完，請洽詢教練");
+        return;
+      case "planNotFound":
+        await failed("找不到可用的訓練計畫");
+        return;
+      case "traineeNotFound":
+        await failed("找不到你的資料");
+        return;
+      case "courseNotFound":
+        await failed("找不到這堂課程，請重新點選「訓練簽到」");
+        return;
     }
   }
 

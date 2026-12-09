@@ -3,7 +3,9 @@ import {
   IsDefined,
   IsEnum,
   IsNotEmpty,
+  IsInt,
   IsNumber,
+  Max,
   Min,
   IsArray,
   IsObject,
@@ -62,9 +64,11 @@ export class TrainingPlanDto {
   planType: PlanType;
 
   // decorator 由下而上執行：必填 → 型別 → 範圍（排列規則見 id-validators.ts）
-  @Min(1)
-  @IsNumber()
-  @IsDefined()
+  @Max(1000, { message: "額度不可超過 1000" })
+  @Min(1, { message: "額度至少為 1" })
+  @IsInt({ message: "額度必須是整數" })
+  @IsNumber({}, { message: "額度必須是數字" })
+  @IsDefined({ message: "額度為必填" })
   @Type(() => Number)
   quota: number;
 

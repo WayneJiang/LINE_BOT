@@ -3,6 +3,7 @@ import {
   SOCIAL_ID_BIND_LOCK_NS,
   lockFounderChange,
   lockSocialId,
+  setLockTimeout,
 } from "./bind-lock";
 import { FREELANCE_RENTAL_LOCK_NS } from "./overlap";
 
@@ -55,5 +56,23 @@ describe("lockSocialId", () => {
       query: jest.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(error),
     };
     await expect(lockSocialId(manager as never, "U1")).rejects.toBe(error);
+  });
+});
+
+describe("setLockTimeout", () => {
+  it("預設 3s，可指定逾時，一律參數化", async () => {
+    const manager = { query: jest.fn().mockResolvedValue([]) };
+    await setLockTimeout(manager as never);
+    await setLockTimeout(manager as never, "1500ms");
+    expect(manager.query).toHaveBeenNthCalledWith(
+      1,
+      "SELECT set_config('lock_timeout', $1, true)",
+      ["3s"],
+    );
+    expect(manager.query).toHaveBeenNthCalledWith(
+      2,
+      "SELECT set_config('lock_timeout', $1, true)",
+      ["1500ms"],
+    );
   });
 });

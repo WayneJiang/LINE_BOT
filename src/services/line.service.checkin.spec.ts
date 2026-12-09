@@ -96,6 +96,7 @@ describe("LineService「訓練簽到」分則回覆（T4）", () => {
       null,
       planRepo as never,
       null,
+      null as never,
     );
   });
 

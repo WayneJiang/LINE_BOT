@@ -62,8 +62,20 @@ import { PdfService } from "src/services/pdf.service";
 import { del, list, put } from "@vercel/blob";
 import { BLOB_LIST_MAX_PAGES } from "../utils/blob-list";
 import { LINE_USER_ID_PATTERN } from "../utils/line-user-id";
-import { lockFounderChange, lockSocialId } from "../utils/bind-lock";
-import { dbErrorInfo, isLockTimeout } from "../utils/db-error";
+import {
+  lockFounderChange,
+  lockSocialId,
+  setLockTimeout,
+} from "../utils/bind-lock";
+import { dbErrorInfo, isLockBusy, isLockTimeout } from "../utils/db-error";
+import {
+  countActiveRecords,
+  LockedPlan,
+  lockPlansForUpdate,
+  lockRecordForUpdate,
+  readRecordFk,
+  recomputePlanDates,
+} from "../utils/plan-quota";
 import { NO_SHOW_SQL } from "../utils/rental-status";
 import { BUSINESS_TZ, monthRange } from "../utils/rental-time";
 import { VenueRentalRow } from "../utils/venue-rental-summary";
@@ -112,6 +124,7 @@ interface GroupFitnessSummaryRaw {
 }
 
 const MSG_RELATION_MISMATCH = "資料關聯不一致";
+const MSG_DATA_CHANGED = "資料已變更，請重新整理後再試";
 const UQ_TRAINEE_SOCIAL_ID = "unique_trainee";
 const PG_UNIQUE_VIOLATION = "23505";
 const MSG_TRAINEE_IS_COACH = "此 LINE 帳號已是教練帳號，無法註冊為學員";
@@ -662,7 +675,8 @@ export class DataService {
    * 整段在交易內，先以 pessimistic_write 鎖定計畫列（不帶 relations）：
    * - body.trainee 與計畫目前的學員不同，且計畫底下有任何紀錄（含軟刪除）→ 400；
    * - 計畫從團課改成其他類型時，同一交易內把該計畫下所有紀錄（含軟刪除）的 openingCourse 清為 null，
-   *   避免日後改回團課時殘留的開課關聯重新生效。
+   *   避免日後改回團課時殘留的開課關聯重新生效；
+   * - 額度有變更時，新額度不可少於目前的有效簽到數（400），並在更新後重算 start／end。
    */
   async updateTrainingPlan(
     id: number,
@@ -672,14 +686,13 @@ export class DataService {
     const editorId = this.requireEditorId(principal);
     try {
       return await this.dataSource.transaction(async (manager) => {
+        await setLockTimeout(manager);
         const planRepository = manager.getRepository(TrainingPlan);
         const recordRepository = manager.getRepository(TrainingRecord);
-        // 先單獨加鎖（不帶 relations：PostgreSQL 的 FOR UPDATE 不能用在 LEFT JOIN 的可為空側）
-        const locked = await planRepository.findOne({
-          where: { id },
-          lock: { mode: "pessimistic_write" },
-        });
-        if (!locked) {
+        // 先單獨加鎖（不帶 relations：PostgreSQL 的 FOR UPDATE 不能用在 LEFT JOIN 的可為空側）；
+        // 鎖住的列只用來讀 quota，關聯一律從下面重新查詢的結果讀取
+        const locked = (await lockPlansForUpdate(manager, [id])).get(id);
+        if (!locked || locked.deletedDate) {
           return false;
         }
         // 驗證 TrainingPlan 是否存在
@@ -720,6 +733,15 @@ export class DataService {
           return false;
         }
 
+        // 額度有變更時，新額度不可少於目前的有效簽到數（額度不變時不檢查，已超額的計畫仍可編輯其他欄位）
+        const quotaChanged = body.quota !== locked.quota;
+        if (quotaChanged) {
+          const used = await countActiveRecords(manager, id);
+          if (body.quota < used) {
+            throw new BadRequestException(`額度不可少於已簽到的 ${used} 堂`);
+          }
+        }
+
         // 更新 TrainingPlan 基本資料
         await planRepository.update(
           { id },
@@ -741,6 +763,10 @@ export class DataService {
             { trainingPlan: { id } },
             { openingCourse: null },
           );
+        }
+
+        if (quotaChanged) {
+          await recomputePlanDates(manager, id);
         }
 
         // 處理訓練時段的更新
@@ -768,9 +794,9 @@ export class DataService {
         return true;
       });
     } catch (error) {
-      // 400 不可被吞成 false；拿不到鎖回 503
+      // 400 不可被吞成 false；拿不到鎖或 deadlock 回 503
       if (error instanceof HttpException) throw error;
-      if (isLockTimeout(error)) {
+      if (isLockBusy(error)) {
         throw new ServiceUnavailableException("系統忙碌，請稍後再試");
       }
       this.logDbError("更新 TrainingPlan 時發生錯誤:", error);
@@ -851,8 +877,9 @@ export class DataService {
   /**
    * D15：寫入關聯一致性（違反回 400）——
    * 計畫必須屬於該學員；只有團課計畫可以指定開課。
-   * 讀取驗證用的 TrainingPlan 與 OpeningCourse 時加 pessimistic_read（FOR SHARE），
-   * 避免驗證通過後、寫入前被其他請求改掉。
+   * 先以 pessimistic_write 鎖住計畫列（與 LINE 簽到、改額度共用同一把鎖），
+   * 額度已滿回 400；OpeningCourse 以 pessimistic_read（FOR SHARE）讀取，
+   * 避免驗證通過後、寫入前被其他請求改掉。寫入後重算計畫的 start／end。
    */
   async createTrainingRecord(
     body: CreateTrainingRecordDto,
@@ -861,27 +888,28 @@ export class DataService {
     const editorId = this.requireEditorId(principal);
     try {
       return await this.dataSource.transaction(async (manager) => {
+        await setLockTimeout(manager);
         const planRepository = manager.getRepository(TrainingPlan);
+        // 先單獨加寫入鎖（不帶 relations），再另外查學員關聯；已軟刪除的計畫視為不存在
+        const lockedPlan = (
+          await lockPlansForUpdate(manager, [body.trainingPlan])
+        ).get(body.trainingPlan);
         // 驗證相關實體是否存在
         const trainee = await manager
           .getRepository(Trainee)
           .findOneBy({ id: body.trainee });
-        // 先單獨加共享鎖（不帶 relations），再另外查學員關聯
-        const lockedPlan = await planRepository.findOne({
-          where: { id: body.trainingPlan },
-          lock: { mode: "pessimistic_read" },
-        });
-        const trainingPlan = lockedPlan
-          ? await planRepository.findOne({
-              where: { id: body.trainingPlan },
-              relations: { trainee: true },
-            })
-          : null;
+        const trainingPlan =
+          lockedPlan && !lockedPlan.deletedDate
+            ? await planRepository.findOne({
+                where: { id: body.trainingPlan },
+                relations: { trainee: true },
+              })
+            : null;
         const editor = await manager
           .getRepository(Coach)
           .findOneBy({ id: editorId });
 
-        if (!trainee || !trainingPlan || !editor) {
+        if (!trainee || !trainingPlan || !editor || !lockedPlan) {
           return false;
         }
 
@@ -904,6 +932,12 @@ export class DataService {
           }
         }
 
+        // 額度已滿不可再新增有效紀錄（計數與寫入都在計畫列的寫入鎖內）
+        const used = await countActiveRecords(manager, body.trainingPlan);
+        if (used >= lockedPlan.quota) {
+          throw new BadRequestException("此訓練計畫的額度已用完，請先提高額度");
+        }
+
         // 建立訓練紀錄
         const recordRepository = manager.getRepository(TrainingRecord);
         const trainingRecord = recordRepository.create({
@@ -915,12 +949,13 @@ export class DataService {
         });
 
         await recordRepository.save(trainingRecord);
+        await recomputePlanDates(manager, body.trainingPlan);
         return true;
       });
     } catch (error) {
-      // 400 不可被吞成 false；拿不到鎖回 503
+      // 400 不可被吞成 false；拿不到鎖或 deadlock 回 503
       if (error instanceof HttpException) throw error;
-      if (isLockTimeout(error)) {
+      if (isLockBusy(error)) {
         throw new ServiceUnavailableException("系統忙碌，請稍後再試");
       }
       this.logDbError("建立 TrainingRecord 時發生錯誤:", error);
@@ -934,7 +969,10 @@ export class DataService {
    * - 沒帶 trainingPlan 時維持原計畫——不得以 undefined 查詢
    *   （TypeORM 在條件值為 undefined 時會忽略該條件，可能取到任意一筆計畫）；
    * - 只有團課計畫可以指定開課；目標計畫不是團課而原紀錄有殘留開課、請求又沒帶 openingCourse 時，清為 null；
-   * - 驗證用的 TrainingPlan／OpeningCourse 加 pessimistic_read（FOR SHARE）；拿不到鎖回 503。
+   * - 取鎖順序：計畫（新、舊，id 由小到大，pessimistic_write）→ 紀錄（FOR UPDATE）→ 開課（FOR SHARE）；
+   * - 紀錄的計畫一律讀原始 FK；鎖紀錄後發現 FK 與先前讀到的不同 → 409；
+   * - 移到另一個計畫時，目標計畫額度已滿 → 400；寫入後對新、舊計畫重算 start／end；
+   * - 拿不到鎖或 deadlock 回 503。
    */
   async updateTrainingRecord(
     id: number,
@@ -943,50 +981,59 @@ export class DataService {
   ): Promise<boolean> {
     const editorId = this.requireEditorId(principal);
     try {
-      // 讀取 → 關聯驗證 → 寫入 在同一個交易內，並對目標紀錄加 pessimistic_write 鎖，
+      // 讀取 → 關聯驗證 → 寫入 在同一個交易內，並對目標紀錄加 FOR UPDATE 鎖，
       // 避免驗證通過後、寫入前被其他請求改掉（例如計畫換學員）
       return await this.dataSource.transaction(async (manager) => {
+        await setLockTimeout(manager);
         const recordRepository = manager.getRepository(TrainingRecord);
-        // 先單獨加鎖（不帶 relations：PostgreSQL 的 FOR UPDATE 不能用在 LEFT JOIN 的可為空側）
-        const locked = await recordRepository.findOne({
-          where: { id },
-          lock: { mode: "pessimistic_write" },
-        });
-        if (!locked) {
+
+        // 先不加鎖讀出原始 FK，才知道要鎖哪些計畫
+        const pre = await readRecordFk(manager, id);
+        if (!pre || pre.deletedDate) {
           return false;
         }
-        const trainingRecord = await recordRepository.findOne({
-          where: { id },
-          relations: {
-            trainee: true,
-            trainingPlan: true,
-            openingCourse: true,
-          },
-        });
-        if (!trainingRecord) {
+        const oldPlanId = pre.trainingPlan;
+        const requestedPlanId =
+          body.trainingPlan !== undefined && body.trainingPlan !== null
+            ? body.trainingPlan
+            : null;
+        const newPlanId = requestedPlanId ?? oldPlanId;
+        const planIds = [oldPlanId, newPlanId].filter(
+          (v): v is number => v !== null,
+        );
+        // 兩邊都沒有計畫時不鎖計畫、也不重算
+        const lockedPlans =
+          planIds.length > 0
+            ? await lockPlansForUpdate(manager, planIds)
+            : new Map<number, LockedPlan>();
+
+        // 一律鎖紀錄；FK 與先前讀到的不同（含 null 與有值之間的變化）→ 409
+        const lockedRecord = await lockRecordForUpdate(manager, id);
+        if (!lockedRecord || lockedRecord.deletedDate) {
           return false;
+        }
+        if (lockedRecord.trainingPlan !== oldPlanId) {
+          throw new ConflictException(MSG_DATA_CHANGED);
         }
 
-        let trainingPlan: TrainingPlan | null = trainingRecord.trainingPlan;
-        if (body.trainingPlan !== undefined && body.trainingPlan !== null) {
+        let nextPlan: TrainingPlan | null = null;
+        if (requestedPlanId !== null) {
+          const lockedNext = lockedPlans.get(requestedPlanId);
+          if (!lockedNext || lockedNext.deletedDate) {
+            return false;
+          }
           const planRepository = manager.getRepository(TrainingPlan);
-          // 先單獨加共享鎖（不帶 relations），再另外查學員關聯
-          const lockedPlan = await planRepository.findOne({
-            where: { id: body.trainingPlan },
-            lock: { mode: "pessimistic_read" },
+          // 鎖住的列沒有關聯，另外查學員
+          nextPlan = await planRepository.findOne({
+            where: { id: requestedPlanId },
+            relations: { trainee: true },
           });
-          const nextPlan = lockedPlan
-            ? await planRepository.findOne({
-                where: { id: body.trainingPlan },
-                relations: { trainee: true },
-              })
-            : null;
           if (!nextPlan) {
             return false;
           }
           // 任一側沒有學員（null／undefined）一律拒絕，不能讓 undefined !== undefined 放行
           const nextTraineeId = nextPlan.trainee?.id;
-          const recordTraineeId = trainingRecord.trainee?.id;
+          const recordTraineeId = lockedRecord.trainee;
           if (
             typeof nextTraineeId !== "number" ||
             typeof recordTraineeId !== "number" ||
@@ -994,7 +1041,6 @@ export class DataService {
           ) {
             throw new BadRequestException(MSG_RELATION_MISMATCH);
           }
-          trainingPlan = nextPlan;
         }
 
         const editor = await manager
@@ -1019,26 +1065,45 @@ export class DataService {
           }
         }
 
-        const isGroupPlan = trainingPlan?.planType === PlanType.GroupFitness;
+        // 目標計畫的類型一律從鎖住的列讀取（鎖住的列沒有關聯，但 planType 是純量欄位）
+        // 已軟刪除的計畫不算團課（與修改前透過 relation 讀到 null 的行為一致）
+        const targetLocked =
+          newPlanId !== null ? lockedPlans.get(newPlanId) : undefined;
+        const targetPlanType =
+          targetLocked && !targetLocked.deletedDate
+            ? targetLocked.planType
+            : null;
+        const isGroupPlan = targetPlanType === PlanType.GroupFitness;
         if (openingCourse && !isGroupPlan) {
           throw new BadRequestException(MSG_RELATION_MISMATCH);
         }
         // 目標計畫不是團課、請求沒帶 openingCourse，而紀錄有殘留的開課：直接清為 null（不回 400）
         if (
           openingCourse === undefined &&
-          trainingRecord.openingCourse &&
+          lockedRecord.openingCourse !== null &&
           !isGroupPlan
         ) {
           openingCourse = null;
+        }
+
+        // 移到另一個計畫：目標計畫額度已滿 → 400
+        if (newPlanId !== null && newPlanId !== oldPlanId) {
+          const lockedTarget = lockedPlans.get(newPlanId);
+          if (lockedTarget) {
+            const used = await countActiveRecords(manager, newPlanId);
+            if (used >= lockedTarget.quota) {
+              throw new BadRequestException(
+                "目標訓練計畫的額度已用完，請先提高額度",
+              );
+            }
+          }
         }
 
         // 更新訓練紀錄：只寫入有帶的欄位（沒帶 date 不得把 createdDate 寫成 undefined／清掉）
         await recordRepository.update(
           { id },
           {
-            ...(body.trainingPlan !== undefined && body.trainingPlan !== null
-              ? { trainingPlan: trainingPlan }
-              : {}),
+            ...(nextPlan ? { trainingPlan: nextPlan } : {}),
             editor: editor,
             ...(body.date !== undefined && body.date !== null
               ? { createdDate: body.date }
@@ -1049,11 +1114,16 @@ export class DataService {
           },
         );
 
+        // 新、舊計畫都重算（含只改 createdDate 的情況）；已軟刪除的計畫重算是 no-op
+        for (const planId of new Set(planIds)) {
+          await recomputePlanDates(manager, planId);
+        }
+
         return true;
       });
     } catch (error) {
       if (error instanceof HttpException) throw error;
-      if (isLockTimeout(error)) {
+      if (isLockBusy(error)) {
         throw new ServiceUnavailableException("系統忙碌，請稍後再試");
       }
       this.logDbError("更新 TrainingRecord 時發生錯誤:", error);
@@ -1061,19 +1131,44 @@ export class DataService {
     }
   }
 
+  /**
+   * 取鎖順序：計畫（pessimistic_write）→ 紀錄（FOR UPDATE）→ 軟刪除 → 重算 start／end。
+   * 紀錄指向已軟刪除的計畫時仍可刪除（重算是 no-op）；紀錄不存在或已刪除維持回 true（冪等）。
+   */
   async deleteTrainingRecord(
     id: number,
     principal: Principal,
   ): Promise<boolean> {
     try {
-      const result = await this.trainingRecordRepository.softDelete({
-        id,
-        deletedDate: IsNull(),
+      const affected = await this.dataSource.transaction(async (manager) => {
+        await setLockTimeout(manager);
+        const pre = await readRecordFk(manager, id);
+        if (!pre || pre.deletedDate) return 0;
+        const planId = pre.trainingPlan;
+        if (planId !== null) {
+          await lockPlansForUpdate(manager, [planId]);
+        }
+        const lockedRecord = await lockRecordForUpdate(manager, id);
+        if (!lockedRecord || lockedRecord.deletedDate) return 0;
+        if (lockedRecord.trainingPlan !== planId) {
+          throw new ConflictException(MSG_DATA_CHANGED);
+        }
+        const result = await manager
+          .getRepository(TrainingRecord)
+          .softDelete({ id, deletedDate: IsNull() });
+        if (planId !== null) {
+          await recomputePlanDates(manager, planId);
+        }
+        return result?.affected ?? 0;
       });
-      // 只有實際刪除（affected > 0）才記稽核
-      if (result?.affected) this.audit("trainingRecord.delete", principal, id);
+      // 只有實際刪除（affected > 0）才記稽核；commit 之後才記
+      if (affected) this.audit("trainingRecord.delete", principal, id);
       return true;
     } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (isLockBusy(error)) {
+        throw new ServiceUnavailableException("系統忙碌，請稍後再試");
+      }
       this.logDbError("刪除 TrainingRecord 時發生錯誤:", error);
       return false;
     }

@@ -67,6 +67,7 @@ describe("LINE「產生報表」只限 Founder（S4）", () => {
       null,
       null,
       null,
+      null as never,
     );
   });
 
@@ -253,6 +254,7 @@ describe("LINE「產生報表」錯誤處理（T3）", () => {
       null,
       null,
       null,
+      null as never,
     );
   });
 

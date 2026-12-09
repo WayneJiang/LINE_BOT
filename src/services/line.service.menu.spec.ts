@@ -92,6 +92,7 @@ describe("LineService 選單指令：文字與 postback 一致", () => {
       {} as never,
       planRepo as never,
       {} as never,
+      {} as never,
     );
   });
   afterEach(() => jest.restoreAllMocks());

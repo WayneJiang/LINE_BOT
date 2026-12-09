@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- jest mock 的呼叫參數為 any */
+/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- jest mock 的呼叫參數為 any */
 import {
   BadRequestException,
   ConflictException,
@@ -11,6 +11,16 @@ import { registerSrcAlias } from "../../test/src-alias";
 import type { Principal } from "../auth/principal";
 import { CoachType, PlanType } from "../enums/enum-constant";
 import { AccessPolicyService } from "./access-policy.service";
+
+// plan-quota helper 全部以 jest.fn 取代（預設行為見 beforeEach）；鎖住的列只有純量欄位，沒有任何關聯
+jest.mock("../utils/plan-quota", () => {
+  const get =
+    (name: string) =>
+    (...args: unknown[]) =>
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return, @typescript-eslint/no-explicit-any
+      (globalThis as any).__quotaMock[name](...args);
+  return new Proxy({}, { get: (_t, prop: string) => get(prop) });
+});
 
 registerSrcAlias();
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -72,9 +82,58 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
   let recordCount: number;
   let logs: string[];
   let transaction: jest.Mock;
+  let managerQuery: jest.Mock;
   let service: InstanceType<typeof DataService>;
+  /** 計畫 id → 鎖住的列的 planType（預設 PrivateTraining） */
+  let lockedPlanType: Record<number, PlanType>;
+  let lockedQuota: Record<number, number>;
+  let recordFk: {
+    trainingPlan: number | null;
+    trainee: number | null;
+    openingCourse: number | null;
+    deletedDate: Date | null;
+  };
+  let quotaMock: Record<string, jest.Mock>;
 
   beforeEach(() => {
+    lockedPlanType = {};
+    lockedQuota = {};
+    recordFk = {
+      trainingPlan: 5,
+      trainee: 9,
+      openingCourse: null,
+      deletedDate: null,
+    };
+    quotaMock = {
+      lockPlansForUpdate: jest.fn((_m: unknown, ids: number[]) =>
+        Promise.resolve(
+          new Map(
+            Array.from(new Set(ids))
+              .sort((a, b) => a - b)
+              .map((id) => [
+                id,
+                {
+                  id,
+                  quota: lockedQuota[id] ?? 10,
+                  planType: lockedPlanType[id] ?? PlanType.PrivateTraining,
+                  start: null,
+                  end: null,
+                  deletedDate: null,
+                },
+              ]),
+          ),
+        ),
+      ),
+      readRecordFk: jest.fn((_m: unknown, id: number) =>
+        Promise.resolve({ id, ...recordFk }),
+      ),
+      lockRecordForUpdate: jest.fn((_m: unknown, id: number) =>
+        Promise.resolve({ id, ...recordFk }),
+      ),
+      countActiveRecords: jest.fn().mockResolvedValue(0),
+      recomputePlanDates: jest.fn().mockResolvedValue(undefined),
+    };
+    (globalThis as unknown as { __quotaMock: unknown }).__quotaMock = quotaMock;
     scopeCount = 1;
     traineeQbs = [];
     recordQbs = [];
@@ -123,8 +182,10 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
       TrainingTimeSlot: slotRepo,
       OpeningCourse: courseRepo,
     };
+    managerQuery = jest.fn().mockResolvedValue([]);
     const manager = {
       getRepository: (entity: { name: string }) => byName[entity.name],
+      query: managerQuery,
     };
     transaction = jest.fn((work: (m: unknown) => unknown) => work(manager));
     service = new DataService(
@@ -1012,9 +1073,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
     });
 
     it("團課計畫指定未刪除的開課 → 成功", async () => {
-      recordRepo.findOne.mockResolvedValue(
-        existing({ trainingPlan: { id: 5, planType: PlanType.GroupFitness } }),
-      );
+      lockedPlanType[5] = PlanType.GroupFitness;
       courseRepo.findOne.mockResolvedValue({ id: 7 });
       await expect(
         service.updateTrainingRecord(
@@ -1029,12 +1088,8 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
     });
 
     it("原紀錄有開課、改掛到非團課計畫又沒有帶 openingCourse → 清為 null（不回 400）；明確帶 null 也成功", async () => {
-      recordRepo.findOne.mockResolvedValue(
-        existing({
-          trainingPlan: { id: 5, planType: PlanType.GroupFitness },
-          openingCourse: { id: 7 },
-        }),
-      );
+      lockedPlanType[5] = PlanType.GroupFitness;
+      recordFk.openingCourse = 7;
       planRepo.findOne.mockResolvedValue({
         id: 6,
         planType: PlanType.PrivateTraining,
@@ -1057,9 +1112,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
     });
 
     it("非團課計畫上殘留的開課，在沒有改計畫時不阻擋一般編輯", async () => {
-      recordRepo.findOne.mockResolvedValue(
-        existing({ openingCourse: { id: 7 } }),
-      );
+      recordFk.openingCourse = 7;
       await expect(
         service.updateTrainingRecord(50, { editor: 1 } as never, founder),
       ).resolves.toBe(true);
@@ -1076,7 +1129,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
     });
 
     it("紀錄不存在 → false", async () => {
-      recordRepo.findOne.mockResolvedValue(null);
+      quotaMock.readRecordFk.mockResolvedValue(null);
       await expect(
         service.updateTrainingRecord(50, {} as never, founder),
       ).resolves.toBe(false);
@@ -1205,24 +1258,24 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
 
     describe("D16 交易、鎖與關聯檢查", () => {
       beforeEach(() => {
-        recordRepo.findOne.mockResolvedValue({
-          id: 50,
-          trainee: { id: 9 },
-          trainingPlan: { id: 5, planType: PlanType.PrivateTraining },
-          openingCourse: null,
-        });
         coachRepo.findOneBy.mockResolvedValue({ id: 1 });
       });
 
-      it("整段在 dataSource.transaction 內，並先對目標紀錄加 pessimistic_write 鎖（不帶 relations）", async () => {
+      it("整段在 dataSource.transaction 內：lock_timeout → 先讀 FK → 鎖計畫 → 鎖紀錄（FOR UPDATE），不再用 relation join 讀紀錄", async () => {
         await service.updateTrainingRecord(50, {} as never, founder);
         expect(transaction).toHaveBeenCalledTimes(1);
-        const first = recordRepo.findOne.mock.calls[0][0];
-        expect(first.lock).toEqual({ mode: "pessimistic_write" });
-        expect(first.relations).toBeUndefined();
-        const second = recordRepo.findOne.mock.calls[1][0];
-        expect(second.relations).toBeDefined();
-        expect(second.lock).toBeUndefined();
+        expect(managerQuery.mock.calls[0]).toEqual([
+          "SELECT set_config('lock_timeout', $1, true)",
+          ["3s"],
+        ]);
+        const order = (m: jest.Mock) => m.mock.invocationCallOrder[0];
+        expect(order(quotaMock.readRecordFk)).toBeLessThan(
+          order(quotaMock.lockPlansForUpdate),
+        );
+        expect(order(quotaMock.lockPlansForUpdate)).toBeLessThan(
+          order(quotaMock.lockRecordForUpdate),
+        );
+        expect(recordRepo.findOne).not.toHaveBeenCalled();
       });
 
       it("沒帶 date：不寫入 createdDate；帶 date 才寫入", async () => {
@@ -1242,12 +1295,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
         ["紀錄沒有學員", { id: 6, trainee: { id: 9 } }, null],
         ["兩側都沒有學員（undefined === undefined）", { id: 6 }, null],
       ])("%s → 400，不更新", async (_n, nextPlan, recordTrainee) => {
-        recordRepo.findOne.mockResolvedValue({
-          id: 50,
-          trainee: recordTrainee,
-          trainingPlan: { id: 5, planType: PlanType.PrivateTraining },
-          openingCourse: null,
-        });
+        recordFk.trainee = recordTrainee;
         planRepo.findOne.mockResolvedValue({
           planType: PlanType.PrivateTraining,
           ...nextPlan,
@@ -1263,7 +1311,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
       });
 
       it("鎖不到（紀錄不存在）→ false，不查其他資料", async () => {
-        recordRepo.findOne.mockResolvedValue(null);
+        quotaMock.readRecordFk.mockResolvedValue(null);
         await expect(
           service.updateTrainingRecord(50, {} as never, founder),
         ).resolves.toBe(false);
@@ -1296,19 +1344,20 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
         coachRepo.findOne.mockResolvedValue({ id: 1 });
       });
 
-      it("整段在 transaction 內，先對計畫列加 pessimistic_write 鎖（不帶 relations）", async () => {
+      it("整段在 transaction 內，先設定 lock_timeout，再以 lockPlansForUpdate 鎖計畫列；關聯另外重新查詢（不加鎖）", async () => {
         await expect(
           service.updateTrainingPlan(5, planBody as never, founder),
         ).resolves.toBe(true);
         expect(transaction).toHaveBeenCalledTimes(1);
-        const first = planRepo.findOne.mock.calls[0][0];
-        expect(first.lock).toEqual({ mode: "pessimistic_write" });
-        expect(first.relations).toBeUndefined();
-        expect(planRepo.findOne.mock.calls[1][0].lock).toBeUndefined();
+        expect(managerQuery.mock.calls[0][0]).toContain("lock_timeout");
+        expect(quotaMock.lockPlansForUpdate.mock.calls[0][1]).toEqual([5]);
+        const requery = planRepo.findOne.mock.calls[0][0];
+        expect(requery.relations).toEqual(["trainingTimeSlot", "trainee"]);
+        expect(requery.lock).toBeUndefined();
       });
 
       it("計畫不存在（鎖不到）→ false，不更新", async () => {
-        planRepo.findOne.mockResolvedValue(null);
+        quotaMock.lockPlansForUpdate.mockResolvedValue(new Map());
         await expect(
           service.updateTrainingPlan(5, planBody as never, founder),
         ).resolves.toBe(false);
@@ -1423,7 +1472,8 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
         courseRepo.findOne.mockResolvedValue({ id: 7 });
       });
 
-      it("在 transaction 內；計畫與開課以 pessimistic_read 讀取，計畫的鎖不帶 relations", async () => {
+      it("在 transaction 內；計畫以 lockPlansForUpdate（寫入鎖、不帶 relations）鎖住、關聯另外查，開課以 pessimistic_read 讀取", async () => {
+        lockedPlanType[5] = PlanType.GroupFitness;
         await expect(
           service.createTrainingRecord(
             { trainee: 9, trainingPlan: 5, openingCourse: 7 } as never,
@@ -1431,19 +1481,19 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
           ),
         ).resolves.toBe(true);
         expect(transaction).toHaveBeenCalledTimes(1);
-        const lockCall = planRepo.findOne.mock.calls[0][0];
-        expect(lockCall.lock).toEqual({ mode: "pessimistic_read" });
-        expect(lockCall.relations).toBeUndefined();
-        expect(planRepo.findOne.mock.calls[1][0].relations).toEqual({
+        expect(managerQuery.mock.calls[0][0]).toContain("lock_timeout");
+        expect(quotaMock.lockPlansForUpdate.mock.calls[0][1]).toEqual([5]);
+        expect(planRepo.findOne.mock.calls[0][0].relations).toEqual({
           trainee: true,
         });
+        expect(planRepo.findOne.mock.calls[0][0].lock).toBeUndefined();
         const courseCall = courseRepo.findOne.mock.calls[0][0];
         expect(courseCall.lock).toEqual({ mode: "pessimistic_read" });
         expect(courseCall.relations).toBeUndefined();
       });
 
       it("計畫不存在（鎖不到）→ false，不寫入", async () => {
-        planRepo.findOne.mockResolvedValue(null);
+        quotaMock.lockPlansForUpdate.mockResolvedValue(new Map());
         await expect(
           service.createTrainingRecord(
             { trainee: 9, trainingPlan: 5 } as never,
@@ -1483,12 +1533,8 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
 
     describe("D16 共享鎖與 503", () => {
       beforeEach(() => {
-        recordRepo.findOne.mockResolvedValue({
-          id: 50,
-          trainee: { id: 9 },
-          trainingPlan: { id: 5, planType: PlanType.GroupFitness },
-          openingCourse: null,
-        });
+        lockedPlanType[5] = PlanType.GroupFitness;
+        lockedPlanType[6] = PlanType.GroupFitness;
         coachRepo.findOneBy.mockResolvedValue({ id: 1 });
         planRepo.findOne.mockResolvedValue({
           id: 6,
@@ -1498,7 +1544,7 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
         courseRepo.findOne.mockResolvedValue({ id: 7 });
       });
 
-      it("新計畫與開課以 pessimistic_read 讀取（不帶 relations）", async () => {
+      it("新舊計畫以 lockPlansForUpdate 一起鎖（id 由小到大），開課以 pessimistic_read 讀取", async () => {
         await expect(
           service.updateTrainingRecord(
             50,
@@ -1506,16 +1552,17 @@ describe("DataService：授權、映射與寫入一致性（T4／T5）", () => {
             founder,
           ),
         ).resolves.toBe(true);
-        const planLock = planRepo.findOne.mock.calls[0][0];
-        expect(planLock.lock).toEqual({ mode: "pessimistic_read" });
-        expect(planLock.relations).toBeUndefined();
+        expect(quotaMock.lockPlansForUpdate.mock.calls[0][1]).toEqual([5, 6]);
+        const planRequery = planRepo.findOne.mock.calls[0][0];
+        expect(planRequery.lock).toBeUndefined();
+        expect(planRequery.relations).toEqual({ trainee: true });
         const courseLock = courseRepo.findOne.mock.calls[0][0];
         expect(courseLock.lock).toEqual({ mode: "pessimistic_read" });
         expect(courseLock.relations).toBeUndefined();
       });
 
       it("新計畫不存在 → false；開課不存在 → false", async () => {
-        planRepo.findOne.mockResolvedValueOnce(null);
+        quotaMock.lockPlansForUpdate.mockResolvedValueOnce(new Map());
         await expect(
           service.updateTrainingRecord(
             50,

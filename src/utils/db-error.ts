@@ -36,3 +36,12 @@ export function dbErrorInfo(err: unknown): DbErrorInfo {
 export function isLockTimeout(err: unknown): boolean {
   return dbErrorInfo(err).code === PG_LOCK_NOT_AVAILABLE;
 }
+
+/** deadlock 的 SQLSTATE */
+export const PG_DEADLOCK_DETECTED = "40P01";
+
+/** 拿不到鎖：lock_timeout 逾時（55P03）或 deadlock（40P01） */
+export function isLockBusy(err: unknown): boolean {
+  const code = dbErrorInfo(err).code;
+  return code === PG_LOCK_NOT_AVAILABLE || code === PG_DEADLOCK_DETECTED;
+}

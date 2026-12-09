@@ -246,9 +246,35 @@ export function checkInDoneMessage(timeText: string): Message {
 }
 
 export function checkInFailedMessage(
-  reason: "找不到可用的訓練計畫" | "找不到你的資料",
+  reason:
+    | "找不到可用的訓練計畫"
+    | "找不到你的資料"
+    | "此訓練計畫的額度已用完，請洽詢教練"
+    | "系統忙碌，請稍後再試"
+    | "找不到這堂課程，請重新點選「訓練簽到」",
 ): Message {
   return flexMessage("簽到失敗", cardBubble("簽到失敗", [reason], []));
+}
+
+/** 「再簽到一次」的確認已失效（已簽到過、跨日或額度變動） */
+export function staleCheckInConfirmMessage(): Message {
+  return flexMessage(
+    "簽到確認已失效",
+    cardBubble(
+      "提醒",
+      [
+        "這個確認已失效",
+        "可能剛剛已經完成簽到",
+        "如需再次簽到，請重新點選「訓練簽到」",
+      ],
+      [
+        {
+          role: "secondary",
+          action: { type: "message", label: "訓練簽到", text: "訓練簽到" },
+        },
+      ],
+    ),
+  );
 }
 
 /** 月報卡（LINE「產生報表」與 cron 推播共用）；failedText 以 danger 色條列在卡片內 */

@@ -10,6 +10,7 @@ import {
   noTrainingPlanMessage,
   notTodayCourseMessage,
   openPageMessage,
+  staleCheckInConfirmMessage,
   trainingPlanBubble,
   trainingPlanMessages,
 } from "./training-flex";
@@ -464,17 +465,38 @@ describe("training-flex", () => {
     assertValidFlex(msg);
   });
 
-  it.each(["找不到可用的訓練計畫", "找不到你的資料"] as const)(
-    "checkInFailedMessage(%s)",
-    (reason) => {
-      const msg = checkInFailedMessage(reason);
-      const m = asFlex(msg);
-      expect(m.altText).toBe("簽到失敗");
-      expect(headerTitleOf(m.contents)).toBe("簽到失敗");
-      expect(bulletsOf(m.contents)).toEqual([reason]);
-      assertValidFlex(msg);
-    },
-  );
+  it("staleCheckInConfirmMessage", () => {
+    const msg = staleCheckInConfirmMessage();
+    const m = asFlex(msg);
+    expect(m.altText).toBe("簽到確認已失效");
+    expect(headerTitleOf(m.contents)).toBe("提醒");
+    expect(bulletsOf(m.contents)).toEqual([
+      "這個確認已失效",
+      "可能剛剛已經完成簽到",
+      "如需再次簽到，請重新點選「訓練簽到」",
+    ]);
+    const bs = buttons(m.contents);
+    expect(bs.map((b) => b.action)).toEqual([
+      { type: "message", label: "訓練簽到", text: "訓練簽到" },
+    ]);
+    expect(bs[0]).toEqual(expect.objectContaining({ style: "secondary" }));
+    assertValidFlex(msg);
+  });
+
+  it.each([
+    "找不到可用的訓練計畫",
+    "找不到你的資料",
+    "此訓練計畫的額度已用完，請洽詢教練",
+    "系統忙碌，請稍後再試",
+    "找不到這堂課程，請重新點選「訓練簽到」",
+  ] as const)("checkInFailedMessage(%s)", (reason) => {
+    const msg = checkInFailedMessage(reason);
+    const m = asFlex(msg);
+    expect(m.altText).toBe("簽到失敗");
+    expect(headerTitleOf(m.contents)).toBe("簽到失敗");
+    expect(bulletsOf(m.contents)).toEqual([reason]);
+    assertValidFlex(msg);
+  });
 
   describe("monthlySummaryBubble", () => {
     const uploads = [
