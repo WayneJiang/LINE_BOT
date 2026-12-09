@@ -32,7 +32,7 @@ database/
 ├── ormconfig.ts   # TypeORM CLI 用的 DataSource
 └── migrations/    # migration 檔
 fonts/             # PDF 用的 Noto Sans TC
-scripts/           # pull-prod-db.sh 等
+scripts/           # pull-prod-db.sh、backup-prod-db.sh 等
 ```
 
 ---
@@ -131,6 +131,27 @@ npm run dev                   # 前端 http://localhost:5173
 ```bash
 PG_IMAGE=postgres:18 ./scripts/pull-prod-db.sh
 ```
+
+### 備份正式資料庫到本機 Docker
+
+```bash
+./scripts/backup-prod-db.sh
+```
+
+1. 讀 `.env` 的 `DB_HOST`（改走直連端點），在新的 Postgres 容器裡用 `pg_dump` 完整複製正式資料庫（結構、`migrations` 表與全部資料）。**對正式資料庫唯讀**。
+2. 每次執行都會建立一組新的容器與 volume，名稱為 `linebot-prod-backup-<時間戳記>`；不開放任何 port，完成後容器會停止。不會動到 `linebot-dev-db`。
+3. 最後比對正式庫與備份庫各資料表的筆數；備份期間如果有新的寫入，筆數可能不同，請在離峰時重跑。失敗時會自動移除這次建立的容器與 volume。
+
+```bash
+docker ps -a --filter name=linebot-prod-backup-                     # 列出備份
+docker start <名稱> && docker exec -it <名稱> psql -U postgres -d prod_backup
+docker exec <名稱> pg_dump -U postgres -d prod_backup --format=custom > ~/db-backups/<名稱>.dump
+docker rm -f <名稱> && docker volume rm <名稱>                       # 確認期結束後刪除
+```
+
+- 正式 DB 版本比 17 新時：`PG_IMAGE=postgres:18 ./scripts/backup-prod-db.sh`。
+- 備份只存在這台電腦的 Docker 裡，**內含學員個資**；Docker Desktop 的 Clean / Purge data 或 `docker system prune --volumes` 會把它刪掉。重要操作前請另外在 Neon 建立 branch。
+- 需要還原時，先匯出成檔案還原到新的 Neon branch 確認，不要直接覆蓋正式資料庫（會遺失備份之後的寫入）。
 
 ### 查看 / 操作資料庫
 
@@ -650,7 +671,7 @@ auth | curl -s --config - -X POST https://api-data.line.me/v2/bot/richmenu/<rich
 
 依序進行，每一步確認後再進行下一步：
 
-1. **備份**正式 DB（平台 snapshot，或 `pg_dump`）。
+1. **備份**正式 DB：`./scripts/backup-prod-db.sh`（見「備份正式資料庫到本機 Docker」），並在 Neon 建立 branch。
 2. **索引 migration**：依下方「對正式 DB 執行 Migration」的前綴寫法執行 `typeorm:run`，再以 `typeorm:show` 確認 `1796000000000` 為 `[X]`。
 3. **部署後端**。
 4. **部署前端**（Managment_Web）。
@@ -673,7 +694,7 @@ auth | curl -s --config - -X POST https://api-data.line.me/v2/bot/richmenu/<rich
 
    步驟：
    - 執行 `01`、`02`，**明細交給使用者確認後才可執行修正**。
-   - 執行前緊接著再備份一次。
+   - 執行前緊接著再備份一次（`./scripts/backup-prod-db.sh` 與 Neon branch）。
    - 執行 `04`；腳本會自動比對筆數，不符時整體回滾。
    - 修正後再執行 `01`，四個數字應全為 0。
 
